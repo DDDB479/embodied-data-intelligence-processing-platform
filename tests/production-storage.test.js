@@ -57,9 +57,18 @@ test('full backup restores accounts, source bytes and rebased output paths; tamp
   const bytes = Buffer.from('original-source'), state = store.read('state'), auth = store.read('auth');
   fs.writeFileSync(path.join(directory, 'uploads', 'original.bin'), bytes);
   state.assets.push({ id: 'A', serverFile: { storedName: 'original.bin', sha256: crypto.createHash('sha256').update(bytes).digest('hex') } });
+  const externalManifest = Buffer.from('{"profile":"umi-session-v1"}');
+  fs.writeFileSync(path.join(directory, 'uploads', 'external-manifest.json'), externalManifest);
+  state.assets.push({ id: 'EXT', name: 'external session', frameCount: 12, serverFile: { storedName: 'external-manifest.json', sha256: crypto.createHash('sha256').update(externalManifest).digest('hex'), mode: 'external-umi-session', sourceRoot: 'E:\\external', sourceDirectory: 'E:\\external\\session_1', fileCount: 12 } });
   state.exports = [{ id: 'OUT', directory: path.join(directory, 'deliveries', 'OUT') }];
   auth.users.push({ id: 'owner', passwordHash: 'test-hash' }); store.writeMany([['state', state], ['auth', auth]]);
   const result = await backup(store), source = path.join(directory, 'backups', result.backup), target = path.join(directory, 'restored');
+  assert.equal(result.externalSourceCount, 1);
+  assert.equal(result.externalSourcesIncluded, false);
+  assert.match(result.note, /未复制/);
+  const backupManifest = JSON.parse(await fsp.readFile(path.join(source, 'manifest.json'), 'utf8'));
+  assert.equal(backupManifest.externalSourcesIncluded, false);
+  assert.equal(backupManifest.externalSources[0].sourceRoot, 'E:\\external');
   await verify(source); await restore(source, target);
   const recovered = openStore(target, defaults);
   assert.equal(recovered.read('auth').users[0].passwordHash, 'test-hash');

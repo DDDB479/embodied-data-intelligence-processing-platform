@@ -358,6 +358,16 @@ def check_umi_session(asset, options):
     import numpy as np
     required = asset.get('required') or {}
     issues, limitations = [], []
+    for file_record in asset.get('files') or []:
+        file_path = Path(file_record.get('path') or '')
+        expected_sha256 = str(file_record.get('sha256') or '').strip()
+        if not file_path.is_file():
+            issues.append(umi_issue('missing_source_file', f'UMI 源文件不存在：{file_record.get("relativePath") or file_path.name}', field=file_record.get('relativePath')))
+            continue
+        if expected_sha256:
+            actual_sha256 = hashlib.sha256(file_path.read_bytes()).hexdigest()
+            if actual_sha256 != expected_sha256:
+                issues.append(umi_issue('source_sha256', 'UMI 源文件 SHA-256 与导入清单不一致', field=file_record.get('relativePath'), actual=actual_sha256, expected=expected_sha256))
     missing = [role for role, file in required.items() if not Path(file).is_file()]
     if missing:
         raise ValueError(f'Missing required UMI files: {", ".join(missing)}')

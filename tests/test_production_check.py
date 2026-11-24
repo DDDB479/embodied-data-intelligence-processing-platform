@@ -101,6 +101,15 @@ class ProductionChecks(unittest.TestCase):
             self.assertAlmostEqual(result['metrics']['clampHz'], 60, delta=1)
             self.assertLessEqual(abs(result['sync']['startOffsetMs']), 100)
 
+    def test_umi_source_hash_mismatch_is_blocking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = write_umi_session(Path(directory))
+            files = [{'relativePath': str(path), 'path': str(path), 'role': key, 'sha256': '0' * 64} for key, path in paths.items()]
+            asset = {'sessionId': 'session-test', 'taskName': 'task-umi', 'required': {key: str(value) for key, value in paths.items()}, 'files': files}
+            result = check_umi_session(asset, {'video': {'minWidth': 640, 'minHeight': 480, 'blackRatioMax': .95, 'freezeRatioMax': .98}, 'umi': {}})
+            self.assertEqual(result['status'], 'invalid')
+            self.assertTrue(any(item['code'] == 'source_sha256' for item in result['issues']))
+
     def test_hdf5_profile_checks_numeric_images_and_timeline(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

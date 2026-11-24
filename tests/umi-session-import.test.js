@@ -6,6 +6,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const test = require('node:test');
+const { PlatformStore } = require('../tools/platform-store.cjs');
+const umiData = require('../tools/umi-data.cjs');
 
 const root = path.resolve(__dirname, '..');
 
@@ -71,6 +73,7 @@ test('server directory import aggregates UMI sessions and remains idempotent', a
     assert.equal(imported.status, 201, JSON.stringify(imported.body));
     assert.equal(imported.body.scan.mode, 'umi-session');
     assert.equal(imported.body.scan.sessionCount, 2);
+    assert.ok(imported.body.assets.every(asset => asset.serverFile.provenanceVersion === 'content-sha256-v1' && /^[a-f0-9]{64}$/.test(asset.serverFile.sha256)));
     assert.equal(imported.body.scan.frameCount, 9);
     assert.deepEqual(imported.body.assets.map(asset => asset.name), ['session_00001', 'session_00002']);
     assert.ok(imported.body.assets.every(asset => asset.format === 'UMI_SESSION' && asset.serverFile.mode === 'external-umi-session'));
@@ -81,6 +84,44 @@ test('server directory import aggregates UMI sessions and remains idempotent', a
     assert.equal(repeated.body.createdCount, 0);
     assert.equal(repeated.body.existingCount, 2);
     assert.equal(repeated.body.bundleId, imported.body.bundleId);
+
+    const store = new PlatformStore(dataDir, {});
+    try {
+      const storedState = store.read('state'), asset = storedState.assets.find(item => item.format === 'UMI_SESSION');
+      assert.ok(asset, 'imported UMI session asset is present');
+      const manifestPath = path.join(dataDir, 'uploads', asset.serverFile.storedName);
+      const current = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const legacy = {
+        ...current,
+        fingerprint: current.metadataFingerprint,
+        files: current.files.map(({ sha256, ...file }) => file),
+      };
+      delete legacy.metadataFingerprint;
+      delete legacy.provenanceVersion;
+      fs.writeFileSync(manifestPath, JSON.stringify(legacy, null, 2));
+      asset.serverFile.provenanceVersion = 'legacy-metadata-v1';
+      asset.status = '已通过';
+      asset.lastQcAt = new Date().toISOString();
+      store.write('state', storedState);
+
+      const upgraded = await request(port, 'POST', '/api/provenance/umi-upgrade', { assetIds: [asset.id] }, cookie);
+      assert.equal(upgraded.status, 201, JSON.stringify(upgraded.body));
+      assert.equal(upgraded.body.upgraded, 1);
+      assert.equal(upgraded.body.assets[0].id, asset.id);
+      assert.ok(upgraded.body.assets[0].fileCount > 0);
+      const migrated = umiData.readUmiManifest(manifestPath);
+      assert.equal(migrated.changed, false);
+      assert.equal(migrated.provenanceVersion, 'content-sha256-v1');
+      assert.ok(migrated.members.every(member => /^[a-f0-9]{64}$/.test(member.sha256)));
+      const refreshed = store.read('state').assets.find(item => item.id === asset.id);
+      assert.equal(refreshed.serverFile.provenanceVersion, 'content-sha256-v1');
+      assert.equal(refreshed.status, '待质检');
+      const noOp = await request(port, 'POST', '/api/provenance/umi-upgrade', { assetIds: [asset.id] }, cookie);
+      assert.equal(noOp.status, 200);
+      assert.equal(noOp.body.upgraded, 0);
+    } finally {
+      store.close();
+    }
   } finally {
     if (child.exitCode === null) { child.kill(); await new Promise(resolve => child.once('exit', resolve)); }
     fs.rmSync(fixture, { recursive: true, force: true });

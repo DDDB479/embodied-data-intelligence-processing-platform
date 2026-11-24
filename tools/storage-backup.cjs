@@ -34,6 +34,13 @@ async function backup(store, progress = () => {}) {
     try { state = JSON.parse(snapshot.prepare("SELECT data FROM documents WHERE name='state'").get().data); }
     finally { snapshot.close(); }
     const required = [...new Set((state.assets || []).filter(asset => asset.serverFile).map(asset => path.join('uploads', asset.serverFile.storedName)))];
+    const externalSources = (state.assets || []).filter(asset => asset.serverFile && ['external-hdf5-sequence', 'external-umi-session'].includes(asset.serverFile.mode)).map(asset => ({
+      assetId: asset.id, name: asset.name, mode: asset.serverFile.mode,
+      sourceRoot: asset.serverFile.sourceRoot || asset.sourceRoot || null,
+      sourceDirectory: asset.serverFile.sourceDirectory || asset.sourceDirectory || null,
+      fileCount: Number(asset.serverFile.fileCount || asset.frameCount || 0),
+      exportedSha256: asset.serverFile.sha256 || null,
+    }));
     for (const folder of ['exports', 'deliveries']) {
       const source = path.join(store.directory, folder);
       if (fs.existsSync(source)) required.push(...(await filesIn(source)).map(file => path.join(folder, file)));
@@ -51,10 +58,10 @@ async function backup(store, progress = () => {}) {
       files.push({ path: relative.replaceAll('\\', '/'), sha256: hash });
       progress({ completed: ++completed, total, message: `已备份 ${completed}/${total} 个文件` });
     }
-    await fsp.writeFile(path.join(staging, 'manifest.json'), JSON.stringify({ version: 1, sourceRoot: store.directory, createdAt: new Date().toISOString(), files }, null, 2));
+    await fsp.writeFile(path.join(staging, 'manifest.json'), JSON.stringify({ version: 2, sourceRoot: store.directory, createdAt: new Date().toISOString(), files, externalSourcesIncluded: false, externalSources }, null, 2));
     await verify(staging);
     await fsp.rename(staging, target);
-    return { backup: name, fileCount: files.length, verified: true, note: '数据库、账号、原始文件和交付产物已备份并校验；可用离线恢复工具恢复到空目录。' };
+    return { backup: name, fileCount: files.length, externalSourceCount: externalSources.length, externalSourcesIncluded: false, verified: true, note: externalSources.length ? `数据库、账号、平台内原始文件和交付产物已备份并校验；另有 ${externalSources.length} 个服务端目录引用未复制，恢复时必须保留原数据源。` : '数据库、账号、原始文件和交付产物已备份并校验；可用离线恢复工具恢复到空目录。' };
   } catch (error) {
     // A partial backup is intentionally retained for diagnosis, never advertised as valid.
     throw new Error(`完整备份未完成：${error.message}`);
@@ -62,7 +69,7 @@ async function backup(store, progress = () => {}) {
 }
 async function verify(directory) {
   const root = path.resolve(directory), manifest = JSON.parse(await fsp.readFile(path.join(root, 'manifest.json'), 'utf8'));
-  if (manifest.version !== 1 || !Array.isArray(manifest.files) || !manifest.files.some(item => item.path === 'platform.sqlite')) throw new Error('备份清单无效');
+  if (![1, 2].includes(manifest.version) || !Array.isArray(manifest.files) || !manifest.files.some(item => item.path === 'platform.sqlite')) throw new Error('备份清单无效');
   for (const entry of manifest.files) {
     const file = contained(root, entry.path), stat = await fsp.lstat(file);
     if (!stat.isFile() || stat.isSymbolicLink() || await digest(file) !== entry.sha256) throw new Error(`备份损坏：${entry.path}`);

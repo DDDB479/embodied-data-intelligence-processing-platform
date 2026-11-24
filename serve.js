@@ -11,6 +11,7 @@ const { Transform } = require("stream");
 const { pipeline } = require("stream/promises");
 const hdf5Sequence = require(path.join(__dirname, "tools", "hdf5-sequence.cjs"));
 const umiData = require(path.join(__dirname, 'tools', 'umi-data.cjs'));
+const { parseJsonOutput } = require(path.join(__dirname, 'tools', 'command-output.cjs'));
 
 const fsp = require('node:fs/promises');
 const execFileAsync = promisify(execFile);
@@ -117,6 +118,38 @@ function prepareInspectionManifest(assets, uploadDir, manifestFile, settings, pr
     });
   });
 }
+function upgradeUmiProvenance(assets, uploadDir, progress = () => {}) {
+  const workerFile = path.join(root, 'tools', 'umi-provenance-upgrade-worker.cjs');
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(workerFile, { workerData: { assets, uploadDir } });
+    let settled = false;
+    const finish = (error, results) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error); else resolve(results);
+    };
+    const timer = setTimeout(() => {
+      worker.terminate().catch(() => {});
+      finish(new Error('UMI 溯源升级超过 30 分钟，已终止任务'));
+    }, 30 * 60 * 1000);
+    worker.on('message', message => {
+      if (message?.type === 'progress') {
+        progress({ completed: Number(message.completed || 0), total: Number(message.total || 0), message: `正在升级 UMI 溯源 ${Number(message.completed || 0)}/${Number(message.total || 0)}${message.assetName ? ` · ${message.assetName}` : ''}` });
+      } else if (message?.type === 'result') {
+        finish(null, message.results || []);
+      } else if (message?.type === 'error') {
+        const error = new Error(message.error?.message || 'UMI 溯源升级失败');
+        error.name = message.error?.name || 'Error';
+        finish(error);
+      }
+    });
+    worker.once('error', error => finish(error));
+    worker.once('exit', code => {
+      if (!settled) finish(new Error(`UMI 溯源升级线程异常退出：${code}`));
+    });
+  });
+}
 const { PlatformStore } = require(path.join(root, 'tools', 'platform-store.cjs'));
 const { TaskQueue } = require(path.join(root, 'tools', 'task-queue.cjs'));
 const backupTools = require(path.join(root, 'tools', 'storage-backup.cjs'));
@@ -214,7 +247,7 @@ const ENGINE_OPERATORS = [
 ];
 const DEEP_FORMATS = ["HDF5", "H5", "HDF5_SEQUENCE", "MCAP", "PARQUET", "ZIP", "LEROBOT"];
 const VIDEO_FORMATS = ["MP4", "MOV", "WEBM", "AVI"];
-const SERVICE_VERSION = "3.6.3";
+const SERVICE_VERSION = "3.6.4";
 const OFFICIAL_LEROBOT_VERSION = "0.4.4";
 const TRAINING_DELIVERY_FORMAT = "LeRobot v3.0";
 const loginFailures = new Map();
@@ -458,11 +491,13 @@ async function createUmiSessionDelivery(state, jobId, bundleId, assetList, progr
   fs.mkdirSync(deliveryRoot, { recursive: true });
   const episodes = assetList.map(asset => {
     const session = umiData.readUmiManifest(path.join(uploadDir, asset.serverFile.storedName)), instruction = annotationInstructionForAsset(state, asset);
+    if (session.changed) throw new Error(`UMI Episode ${episodeIndexForAsset(asset)} source set or metadata changed; rerun QC before delivery`);
+    if (asset.serverFile?.provenanceVersion !== 'content-sha256-v1' || session.members.some(member => !/^[a-f0-9]{64}$/.test(String(member.sha256 || '')))) throw new Error(`UMI Episode ${episodeIndexForAsset(asset)} provenance is not upgraded to per-file SHA-256`);
     if (!instruction) throw new Error(`Episode ${episodeIndexForAsset(asset)} is missing an approved instruction`);
     return {
       episodeIndex: episodeIndexForAsset(asset), sessionId: session.sessionId, instruction,
       required: session.required,
-      files: session.members.map(member => ({ path: member.absolutePath, relativePath: member.sourceRelativePath, role: member.role, size: member.size })),
+      files: session.members.map(member => ({ path: member.absolutePath, relativePath: member.sourceRelativePath, role: member.role, size: member.size, sha256: member.sha256 })),
     };
   }).sort((left, right) => left.episodeIndex - right.episodeIndex);
   fs.writeFileSync(requestPath, JSON.stringify({ repoId: `local/${String(bundleId).toLowerCase()}`, sourceProfile: 'umi-session-v1', episodes }, null, 2), 'utf8');
@@ -472,7 +507,7 @@ async function createUmiSessionDelivery(state, jobId, bundleId, assetList, progr
       onProgress: item => progress({ completed: Number(item.completed || 0), total: Number(item.total || 0), message: item.stage === 'verify' ? 'Running official LeRobot load and DataLoader verification' : item.stage === 'package' ? 'Packaging delivery inventory and ZIP' : `Encoding UMI frames ${item.completed || 0}/${item.total || 0}` }),
     });
     const report = JSON.parse(String(stdout || '').trim());
-    if (report.ok !== true || report.officialVerification?.status !== 'passed' || report.officialVerification?.officialLerobotVersion !== OFFICIAL_LEROBOT_VERSION) throw new Error(report.error || 'UMI to LeRobot v3.0 conversion failed');
+    if (report.ok !== true || report.sourceNumericConsistency?.checked !== true || report.officialVerification?.status !== 'passed' || report.officialVerification?.officialLerobotVersion !== OFFICIAL_LEROBOT_VERSION) throw new Error(report.error || 'UMI to LeRobot v3.0 conversion failed or source numeric consistency was not verified');
     const { stdout: checked } = await execFileAsync(python, [path.join(root, 'tools', 'verify_delivery.py'), '--archive', archive, '--target', 'lerobot'], { timeout: 21600000, maxBuffer: 32 * 1024 * 1024, windowsHide: true });
     const verification = JSON.parse(String(checked || '').trim());
     if (verification.ok !== true || verification.officialVerification !== 'passed' || verification.archiveSha256 !== report.archiveSha256) throw new Error(verification.error || 'Independent delivery verification failed');
@@ -766,7 +801,7 @@ function writeAuth(next) {
 }
 function writeAccounts(auth, state) { compactStateCollections(state); getStore().writeMany([['auth', auth], ['state', state]]); healthStateSummary = summarizeStateForHealth(state); }
 
-const JOB_ROUTES = { quality: '/api/qc/run', deep: '/api/assets/lerobot-deep-check', preview: '/api/episodes/preview', recheck: '/api/issues/recheck', convert: '/api/exports/convert', delivery: '/api/exports', backup: '/api/backup', verify: '/api/exports/verify' };
+const JOB_ROUTES = { quality: '/api/qc/run', deep: '/api/assets/lerobot-deep-check', preview: '/api/episodes/preview', recheck: '/api/issues/recheck', convert: '/api/exports/convert', delivery: '/api/exports', backup: '/api/backup', verify: '/api/exports/verify', provenance: '/api/provenance/umi-upgrade' };
 function publicJob(job) {
   const { key, sessionVersion, ...visible } = job;
   return visible;
@@ -821,7 +856,7 @@ async function inspectProductionAssets(state, ids, progress = () => {}) {
   const python = findLerobotPython();
   if (!python) throw new Error('未配置含 pyarrow 的 Python，无法执行生产质检；原问题保留。');
   try {
-    const inspectionContext = context.map(asset => ({ id: asset.id, name: asset.name, format: asset.format, bundleRole: asset.bundleRole, bundleId: asset.bundleId, relativePath: asset.relativePath, frameCount: asset.frameCount, serverFile: { storedName: asset.serverFile?.storedName, mode: asset.serverFile?.mode, fileCount: asset.serverFile?.fileCount, sha256: asset.serverFile?.sha256 } }));
+    const inspectionContext = context.map(asset => ({ id: asset.id, name: asset.name, format: asset.format, bundleRole: asset.bundleRole, bundleId: asset.bundleId, relativePath: asset.relativePath, frameCount: asset.frameCount, serverFile: { storedName: asset.serverFile?.storedName, mode: asset.serverFile?.mode, fileCount: asset.serverFile?.fileCount, sha256: asset.serverFile?.sha256, metadataFingerprint: asset.serverFile?.metadataFingerprint, provenanceVersion: asset.serverFile?.provenanceVersion } }));
     const estimatedFrames = selected.reduce((sum, asset) => sum + (isHdf5SequenceAsset(asset) || isUmiSessionAsset(asset) ? Number(asset.frameCount || asset.serverFile?.fileCount || 0) : 1), 0);
     progress({ completed: 0, total: estimatedFrames, message: `正在读取 ${context.length} 个 Episode 的源文件清单` });
     const prepared = await prepareInspectionManifest(inspectionContext, uploadDir, manifest, { ...state.settings.video, hdf5: state.settings.hdf5 || {} }, item => {
@@ -924,7 +959,7 @@ function permissionFor(req, pathname) {
     [/^\/api\/episodes\/[^/]+\/preview$/, ['资产管理']],
     [/^\/api\/imports\/(?:rollback|analyze|server-directory)$/, ["资产上传", "资产管理"]],
     [/^\/api\/assets\/lerobot-deep-check$/, ["运行质检", "资产管理"]], [/^\/api\/assets\/bulk-delete$/, ["删除数据"]], [/^\/api\/assets\/[^/]+$/, ["删除数据"]], [/^\/api\/assets$/, ["资产上传", "资产管理"]], [/^\/api\/tasks(?:\/status|\/[^/]+)?$/, ["采集任务"]],
-    [/^\/api\/annotations\//, ["标注编辑", "标注审核", "资产管理"]], [/^\/api\/exports(?:\/(?:convert|verify))?$/, ["数据集发布"]],
+    [/^\/api\/annotations\//, ["标注编辑", "标注审核", "资产管理"]], [/^\/api\/exports(?:\/(?:convert|verify))?$/, ["数据集发布"]], [/^\/api\/provenance\//, ["资产管理", "平台设置"]],
     [/^\/api\/datasets(?:\/status)?$/, ["数据集发布"]], [/^\/api\/training\/feedback$/, ["失败样本回流", "训练调度"]],
     [/^\/api\/training(?:\/status)?$/, ["训练调度"]], [/^\/api\/nodes/, ["节点管理"]],
     [/^\/api\/members/, ["成员管理"]], [/^\/api\/qc/, ["运行质检", "资产管理"]], [/^\/api\/issues\/recheck$/, ["运行质检", "问题处置"]],
@@ -1105,9 +1140,17 @@ function parseAnnotationImportSources(input = {}) {
   return { entries, errors, warnings, taskCount: taskMap.size, sourceCount: sources.length, validSourceCount: parsed.length };
 }
 
-function scopedState(state, user) {
-  const assets = hasPermission(user, ["资产查看", "资产上传", "资产管理", "运行质检", "标注查看", "标注审核", "问题查看", "问题处置"]) ? state.assets.filter(item => !item.isDemo && typeAllowed(user, item.type)) : [];
-  const assetIds = new Set(assets.map(item => item.id));
+function visibleAssetsForUser(state, user) {
+  return hasPermission(user, ["资产查看", "资产上传", "资产管理", "运行质检", "标注查看", "标注审核", "问题查看", "问题处置"])
+    ? state.assets.filter(item => !item.isDemo && typeAllowed(user, item.type))
+    : [];
+}
+
+function scopedState(state, user, options = {}) {
+  const allAssets = visibleAssetsForUser(state, user);
+  const requestedLimit = Number(options.assetLimit || 0), assetLimit = Number.isFinite(requestedLimit) && requestedLimit > 0 ? Math.min(Math.floor(requestedLimit), 5000) : 0;
+  const assets = assetLimit ? allAssets.slice(0, assetLimit) : allAssets;
+  const assetIds = new Set(allAssets.map(item => item.id));
   const tasks = hasPermission(user, ["采集任务"]) ? state.tasks.filter(item => typeAllowed(user, item.type)).map(item => enrichTask(state, item)) : [];
   const issues = hasPermission(user, ["问题查看", "问题处置"]) ? state.issues.filter(item => typeAllowed(user, item.type) && (!item.assetId || assetIds.has(item.assetId))) : [];
   const annotations = hasPermission(user, ["标注查看", "标注审核"]) ? state.annotations.filter(item => isCurrentAnnotation(state, item) && typeAllowed(user, item.type) && assetIds.has(item.assetId)) : [];
@@ -1119,8 +1162,8 @@ function scopedState(state, user) {
   const trainingJobs = hasPermission(user, ["训练调度", "数据集查看"]) ? state.trainingJobs.filter(item => datasetIds.has(item.datasetId)) : [];
   const feedbackSamples = hasPermission(user, ["失败样本回流", "训练调度"]) ? state.feedbackSamples.filter(item => typeAllowed(user, item.type) && (!item.datasetId || datasetIds.has(item.datasetId))) : [];
   const rules = state.rules.filter(rule => rule.scope === "全部" || typeAllowed(user, rule.scope));
-  const episodeIds = new Set(assets.map(item => `EP-${item.id}`)), episodeTags = Object.fromEntries(Object.entries(state.episodeTags || {}).filter(([id]) => episodeIds.has(id)));
-  const bundleIds = new Set(assets.map(item => item.bundleId).filter(Boolean)), bundles = (state.bundles || []).filter(item => bundleIds.has(item.id));
+  const episodeIds = new Set(allAssets.map(item => `EP-${item.id}`)), episodeTags = Object.fromEntries(Object.entries(state.episodeTags || {}).filter(([id]) => episodeIds.has(id)));
+  const bundleIds = new Set(allAssets.map(item => item.bundleId).filter(Boolean)), bundles = (state.bundles || []).filter(item => bundleIds.has(item.id));
   const v6Workflows = Object.fromEntries(bundleList(state, user).map(bundle => [bundle.id, deriveV6Workflow(state, bundle.id, user)]).filter(([, workflow]) => workflow));
   const annotationGroups = hasPermission(user, ["标注查看", "标注编辑", "标注审核"]) ? annotationGroupList(state, user) : [], annotationGroupKeys = new Set(annotationGroups.map(item => item.key));
   const annotationStandards = Object.fromEntries(Object.entries(state.annotationStandards || {}).filter(([key]) => annotationGroupKeys.has(key)));
@@ -1129,7 +1172,64 @@ function scopedState(state, user) {
     return { ...job, conversions: Object.fromEntries(Object.entries(job.conversions || {}).map(([format, output]) => [format, { ...output, current: output.ok === true && output.independentVerification?.ok === true && gate?.ready === true && gate.status === "已验收" && output.sourceFingerprint === fingerprint }])) };
   }) : [];
   const exceptionReviews = state.exceptionReviews.filter(review => assetIds.has(review.assetId) && typeAllowed(user, review.type));
-  return { ...state, assets, tasks, issues, annotations, annotationStandards, annotationGroups, exceptionReviews, v6Workflows, nodes, qcBatches, runs, datasets, trainingJobs, feedbackSamples, rules, episodeTags, bundles, exports, members: hasPermission(user, ["成员管理"]) ? state.members : [], audit: hasPermission(user, ["成员管理", "平台设置"]) ? state.audit : [] };
+  const canReadAnnotations = hasPermission(user, ["标注查看", "标注编辑", "标注审核"]);
+  const annotationImports = canReadAnnotations ? (state.annotationImports || []).filter(item => item.bundleId && bundleIds.has(item.bundleId)).map(item => ({ ...item, sources: (item.sources || []).filter(source => assetIds.has(source.assetId)) })).filter(item => item.sources.length || !item.bundleId) : [];
+  const legacyAnnotations = canReadAnnotations ? (state.legacyAnnotations || []).filter(item => item.assetId && assetIds.has(item.assetId) && typeAllowed(user, item.type)) : [];
+  return {
+    assets, assetTotal: allAssets.length, assetLimit: assetLimit || allAssets.length, assetsTruncated: Boolean(assetLimit && allAssets.length > assets.length),
+    tasks, issues, annotations, annotationStandards, annotationGroups, exceptionReviews,
+    annotationImports, legacyAnnotations, issueHistorySummary: state.issueHistorySummary || { archivedCount: 0, lastCompactedAt: null },
+    notificationsReadAt: state.notificationsReadAt || null, settings: state.settings || {},
+    v6Workflows, nodes, qcBatches, runs, datasets, trainingJobs, feedbackSamples, rules,
+    episodeTags, bundles, exports, members: hasPermission(user, ["成员管理"]) ? state.members : [],
+    audit: hasPermission(user, ["成员管理", "平台设置"]) ? state.audit : [],
+  };
+}
+
+function scopedStateSummary(state, user) {
+  const allAssets = visibleAssetsForUser(state, user), assetIds = new Set(allAssets.map(item => item.id));
+  const canReadAssets = hasPermission(user, ["资产查看", "资产上传", "资产管理", "运行质检", "标注查看", "标注审核", "问题查看", "问题处置"]);
+  const tasks = hasPermission(user, ["采集任务"]) ? state.tasks.filter(item => typeAllowed(user, item.type)) : null;
+  const issues = hasPermission(user, ["问题查看", "问题处置"]) ? state.issues.filter(item => typeAllowed(user, item.type) && (!item.assetId || assetIds.has(item.assetId))) : null;
+  const annotations = hasPermission(user, ["标注查看", "标注审核"]) ? state.annotations.filter(item => isCurrentAnnotation(state, item) && typeAllowed(user, item.type) && assetIds.has(item.assetId)) : null;
+  const bundleIds = new Set(allAssets.map(item => item.bundleId).filter(Boolean));
+  const bundles = canReadAssets ? (state.bundles || []).filter(item => bundleIds.has(item.id)) : null;
+  const datasets = hasPermission(user, ["数据集查看", "数据集发布", "训练调度"])
+    ? state.datasets.filter(dataset => (dataset.assets || []).some(asset => typeAllowed(user, asset.type)))
+    : null;
+  const datasetIds = new Set((datasets || []).map(item => item.id));
+  const nodes = hasPermission(user, ["节点管理"]) ? state.nodes.filter(item => typeAllowed(user, item.type)) : null;
+  const qcBatches = hasPermission(user, ["运行质检", "资产查看", "资产管理"])
+    ? state.qcBatches.filter(batch => (batch.results || []).some(item => typeAllowed(user, item.type)))
+    : null;
+  const runs = hasPermission(user, ["运行质检", "资产查看", "资产管理"])
+    ? state.runs.filter(run => !run.targetIds?.length || run.targetIds.some(id => assetIds.has(id)))
+    : null;
+  const byType = DATA_TYPES.filter(type => typeAllowed(user, type)).reduce((result, type) => {
+    result[type] = allAssets.filter(item => item.type === type).length;
+    return result;
+  }, {});
+  return {
+    generatedAt: new Date().toISOString(),
+    assets: canReadAssets ? {
+      total: allAssets.length,
+      byType,
+      withOriginal: allAssets.filter(item => item.serverFile).length,
+      passed: allAssets.filter(item => item.status === "已通过").length,
+      pendingQc: allAssets.filter(item => !item.lastQcAt || item.status !== "已通过").length,
+    } : null,
+    issues: issues ? { open: issues.filter(item => item.status !== "已关闭").length, high: issues.filter(item => item.status !== "已关闭" && item.level === "高").length } : null,
+    tasks: tasks ? { total: tasks.length, running: tasks.filter(item => item.status === "进行中").length, pendingAcceptance: tasks.filter(item => item.status === "待验收").length } : null,
+    annotations: annotations ? { current: annotations.length, pending: annotations.filter(item => ["待审核", "待标注", "标注中"].includes(item.status)).length } : null,
+    bundles: bundles ? { total: bundleIds.size, accepted: bundles.filter(item => item.status === "已验收").length } : null,
+    datasets: datasets ? { total: datasets.length } : null,
+    training: hasPermission(user, ["训练调度", "数据集查看"]) ? { jobs: state.trainingJobs.filter(item => datasetIds.has(item.datasetId)).length } : null,
+    exports: hasPermission(user, ["数据集发布"]) ? { total: state.exports.filter(job => (job.assetIds || []).every(id => assetIds.has(id))).length } : null,
+    nodes: nodes ? { total: nodes.length, online: nodes.filter(item => deriveNodeStatus(item).status === "在线").length } : null,
+    members: hasPermission(user, ["成员管理"]) ? { total: state.members.length } : null,
+    qc: qcBatches ? { batches: qcBatches.length, runs: runs.length } : null,
+    rules: { enabled: state.rules.filter(rule => rule.enabled !== false && (rule.scope === "全部" || typeAllowed(user, rule.scope))).length },
+  };
 }
 function loginAttemptKey(req, email) { return `${req.socket.remoteAddress || "unknown"}:${email}`; }
 function checkLoginLimit(key) {
@@ -1141,15 +1241,25 @@ function recordLoginFailure(key) {
   const current = loginFailures.get(key), now = Date.now();
   loginFailures.set(key, !current || now - current.firstAt > 15 * 60 * 1000 ? { count: 1, firstAt: now } : { ...current, count: current.count + 1 });
 }
+const PAGE_SECURITY_POLICY = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+function securityHeaders(headers = {}) {
+  return {
+    'Content-Security-Policy': PAGE_SECURITY_POLICY, 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()', 'Cross-Origin-Opener-Policy': 'same-origin',
+    ...headers,
+  };
+}
 function sendJson(res, status, value, headers = {}) {
   const payload = Buffer.from(JSON.stringify(value));
   if (payload.length >= 32 * 1024 && /gzip/i.test(String(res.req?.headers?.['accept-encoding'] || ''))) {
-    const compressed = zlib.gzipSync(payload, { level: 6 });
-    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding', 'Content-Length': compressed.length, ...headers });
-    res.end(compressed);
+    zlib.gzip(payload, { level: 6 }, (error, compressed) => {
+      if (error) { res.writeHead(status, securityHeaders({ 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': payload.length, ...headers })); res.end(payload); return; }
+      res.writeHead(status, securityHeaders({ 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding', 'Content-Length': compressed.length, ...headers }));
+      res.end(compressed);
+    });
     return;
   }
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': payload.length, ...headers });
+  res.writeHead(status, securityHeaders({ 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Length': payload.length, ...headers }));
   res.end(payload);
 }
 function sendError(res, status, message, extra = {}) { sendJson(res, status, { ok: false, error: message, ...extra }); }
@@ -1719,7 +1829,7 @@ function runQc(state, request, user = null, started = Date.now()) {
 
 function streamFileResponse(req, res, file, headers = {}) {
   const stat = fs.statSync(file), range = req.headers.range;
-  const responseHeaders = { 'Accept-Ranges': 'bytes', 'Last-Modified': stat.mtime.toUTCString(), 'Cache-Control': 'no-store', ...headers };
+  const responseHeaders = securityHeaders({ 'Accept-Ranges': 'bytes', 'Last-Modified': stat.mtime.toUTCString(), 'Cache-Control': 'no-store', ...headers });
   if (!range) {
     res.writeHead(200, { ...responseHeaders, 'Content-Length': stat.size });
     const stream = fs.createReadStream(file); stream.on('error', () => res.destroy()); stream.pipe(res);
@@ -1810,7 +1920,7 @@ async function generateEpisodePreview(asset, progress = () => {}) {
       timeout: 3600000, maxBuffer: 16 * 1024 * 1024,
       onProgress: item => progress({ completed: Number(item.completed || 0), total: Number(item.total || 0), message: `正在生成${isUmi ? ' UMI H.264 ' : '四路'}预览 ${item.completed || 0}/${item.total || 0}` }),
     });
-    const result = JSON.parse(String(stdout || '').trim());
+    const result = parseJsonOutput(stdout, isUmi ? 'UMI 预览任务' : 'HDF5 预览任务');
     if (result.ok !== true) throw new Error(result.error || '预览生成失败');
     const keep = new Set([path.basename(paths.directory), path.basename(paths.metadata)]);
     for (const name of fs.readdirSync(paths.base)) if (!keep.has(name)) fs.rmSync(path.join(paths.base, name), { recursive: true, force: true });
@@ -2468,6 +2578,12 @@ function registerUmiSessionDirectory(state, body, user, preparedScan = null) {
   const existingByDirectory = new Map(state.assets.filter(asset => asset.serverFile?.mode === 'external-umi-session').map(asset => [path.resolve(asset.sourceDirectory || '').toLowerCase(), asset]));
   const existingSessions = scan.sessions.map(session => ({ session, asset: existingByDirectory.get(path.resolve(session.directory).toLowerCase()) })).filter(item => item.asset);
   if (existingSessions.length === scan.sessions.length) {
+    const changed = existingSessions.filter(item => item.asset.serverFile?.provenanceVersion !== 'content-sha256-v1' || item.asset.serverFile?.sha256 !== item.session.fingerprint);
+    if (changed.length) {
+      const error = new Error(`UMI directory has ${changed.length} sessions with changed content or legacy metadata-only fingerprints; run the provenance upgrade or create a new revision`);
+      error.status = 409;
+      throw error;
+    }
     const bundleIds = [...new Set(existingSessions.map(item => item.asset.bundleId).filter(Boolean))], bundleId = bundleIds.length === 1 ? bundleIds[0] : existingSessions[0].asset.bundleId;
     const bundle = state.bundles.find(item => item.id === bundleId);
     return { bundleId, bundleName: bundle?.name || existingSessions[0].asset.bundleName || scan.rootName, scan, assets: existingSessions.map(item => item.asset), createdCount: 0, existingCount: existingSessions.length };
@@ -2496,7 +2612,7 @@ function registerUmiSessionDirectory(state, body, user, preparedScan = null) {
       episodeIndex: index, frameCount: session.frameCount, taskNameHint: session.taskName,
       serverFile: {
         mode: 'external-umi-session', storedName: manifestName, sourceRoot: scan.rootPath, sourceDirectory: session.directory,
-        originalName: session.name, sha256: session.fingerprint, size: session.totalBytes, fileCount: session.fileCount,
+        originalName: session.name, sha256: session.fingerprint, metadataFingerprint: session.metadataFingerprint, provenanceVersion: 'content-sha256-v1', size: session.totalBytes, fileCount: session.fileCount,
         sequenceProfile: scan.profile, storedAt: now, uploadMode: 'server-directory-reference',
         contentCheck: { valid: true, extension: 'UMI_SESSION', detail: `Registered UMI session with ${session.fileCount} source files`, recordCount: session.frameCount },
       },
@@ -2596,12 +2712,12 @@ function exportGate(state, user = null) {
 function streamExportManifest(res, state, id) {
   const job = state.exports.find(item => item.id === id), file = job?.fileName ? path.join(exportDir, job.fileName) : "";
   if (!job || !file || !file.startsWith(exportDir) || !fs.existsSync(file)) { sendError(res, 404, "交付清单不存在"); return; }
-  const stat = fs.statSync(file); res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Content-Length": stat.size, "Content-Disposition": `attachment; filename="${safeName(job.name)}-manifest.json"`, "Cache-Control": "no-store" }); fs.createReadStream(file).pipe(res);
+  const stat = fs.statSync(file); res.writeHead(200, securityHeaders({ "Content-Type": "application/json; charset=utf-8", "Content-Length": stat.size, "Content-Disposition": `attachment; filename="${safeName(job.name)}-manifest.json"`, "Cache-Control": "no-store" })); fs.createReadStream(file).pipe(res);
 }
 function streamExportAnnotations(res, state, id) {
   const job = state.exports.find(item => item.id === id), file = job ? path.join(exportDir, `${job.id}-annotations.jsonl`) : "";
   if (!job || !Number(job.annotationCount) || !file.startsWith(exportDir) || !fs.existsSync(file)) { sendError(res, 404, "该交付记录没有可下载的 Episode 标注文件"); return; }
-  const stat = fs.statSync(file); res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Content-Length": stat.size, "Content-Disposition": `attachment; filename="${safeName(job.name)}-annotations.jsonl"`, "Cache-Control": "no-store" }); fs.createReadStream(file).pipe(res);
+  const stat = fs.statSync(file); res.writeHead(200, securityHeaders({ "Content-Type": "application/x-ndjson; charset=utf-8", "Content-Length": stat.size, "Content-Disposition": `attachment; filename="${safeName(job.name)}-annotations.jsonl"`, "Cache-Control": "no-store" })); fs.createReadStream(file).pipe(res);
 }
 function assetFolderKey(asset) {
   const explicit = [asset?.sourceRoot, asset?.sourceFolder].map(value => String(value || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")).filter(Boolean).join("/");
@@ -2642,7 +2758,7 @@ function reconcileStorage(state) {
 }
 
 async function handleApi(req, res, pathname, url) {
-  if (req.method === "OPTIONS") { res.writeHead(204, { "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS", "Access-Control-Allow-Headers": "Content-Type,X-File-Name,Upload-Offset" }); res.end(); return true; }
+  if (req.method === "OPTIONS") { res.writeHead(204, securityHeaders({ "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS", "Access-Control-Allow-Headers": "Content-Type,X-File-Name,Upload-Offset" })); res.end(); return true; }
   if (!pathname.startsWith("/api/")) return false;
   if (req.method === 'PATCH' && /^\/api\/uploads\/[a-f0-9-]+$/.test(pathname)) {
     try {
@@ -2830,6 +2946,28 @@ async function handleApi(req, res, pathname, url) {
     return true;
   }
 
+  if (req.method === "GET" && pathname === "/api/state/summary") {
+    sendJson(res, 200, { ok: true, ...scopedStateSummary(state, currentUser), rolePolicies: ROLE_POLICIES, authMode: "local", currentUser: publicUser(currentUser), accessScope: { role: currentUser.role, domain: currentUser.domain } });
+    return true;
+  }
+  if (req.method === "GET" && pathname === "/api/state") {
+    const assetLimit = Number(url.searchParams.get('assetLimit') || 0);
+    sendJson(res, 200, { ok: true, ...scopedState(state, currentUser, { assetLimit }), rolePolicies: ROLE_POLICIES, authMode: "local", currentUser: publicUser(currentUser), accessScope: { role: currentUser.role, domain: currentUser.domain } });
+    return true;
+  }
+  if (req.method === "GET" && pathname === "/api/assets/page") {
+    const allAssets = visibleAssetsForUser(state, currentUser), rawOffset = Number(url.searchParams.get('offset') || 0), rawLimit = Number(url.searchParams.get('limit') || 300);
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+    const limit = Number.isFinite(rawLimit) ? Math.min(1000, Math.max(1, Math.floor(rawLimit))) : 300;
+    const assets = allAssets.slice(offset, offset + limit);
+    sendJson(res, 200, { ok: true, assets, total: allAssets.length, offset, limit, nextOffset: offset + assets.length, hasMore: offset + assets.length < allAssets.length, accessScope: currentUser.domain });
+    return true;
+  }
+  if (req.method === "GET" && pathname === "/api/assets") {
+    const allAssets = visibleAssetsForUser(state, currentUser);
+    sendJson(res, 200, { ok: true, assets: allAssets, assetTotal: allAssets.length, accessScope: currentUser.domain });
+    return true;
+  }
   const visible = scopedState(state, currentUser);
   const packageRoute = /^\/api\/exports\/([^/]+)\/package$/.exec(pathname);
   if (req.method === "GET" && packageRoute) {
@@ -2837,12 +2975,14 @@ async function handleApi(req, res, pathname, url) {
     if (!job || (job.assetIds || []).some(id => !visible.assets.some(asset => asset.id === id))) { sendError(res, 404, "交付记录不存在或无权访问"); return true; }
     const output = job.conversions?.[url.searchParams.get("format") || "lerobot"];
     const gate = bundleGate(state, job.batchId, currentUser);
-    if (!gate?.ready || gate.status !== "已验收" || output?.sourceFingerprint !== deliverySourceFingerprint(state, job)) { sendError(res, 409, "当前批次门禁或源数据版本已变化，请重新转换"); return true; }
+    const currentFingerprint = deliverySourceFingerprint(state, job), historical = (job.historicalSourceFingerprints || []).includes(output?.sourceFingerprint) && output?.independentVerification?.ok === true;
+    if (!historical && (!gate?.ready || gate.status !== "已验收" || output?.sourceFingerprint !== currentFingerprint)) { sendError(res, 409, "当前批次门禁或源数据版本已变化，请重新转换"); return true; }
     if (!output?.ok || !output.archive || !output.independentVerification?.ok) { sendError(res, 404, "该格式尚未完成转换"); return true; }
     const target = path.resolve(output.archive);
     if (!target.startsWith(path.resolve(deliveryDir) + path.sep) || !fs.existsSync(target)) { sendError(res, 404, "交付包文件不存在"); return true; }
     const stat = fs.statSync(target);
     if (output.archiveBytes != null && Number(output.archiveBytes) !== stat.size) { sendError(res, 409, '交付包大小与校验记录不一致，请重新转换'); return true; }
+    if (await backupTools.digest(target) !== output.archiveSha256) { sendError(res, 409, '交付包 SHA-256 与登记值不一致，请重新转换或恢复可信产物'); return true; }
     streamFileResponse(req, res, target, {
       'Content-Type': 'application/zip',
       'Content-Disposition': `attachment; filename="${safeName(job.id)}-${safeName(output.format)}.zip"`,
@@ -2863,7 +3003,6 @@ async function handleApi(req, res, pathname, url) {
     });
     return true;
   }
-  if (req.method === "GET" && pathname === "/api/state") { sendJson(res, 200, { ok: true, ...visible, rolePolicies: ROLE_POLICIES, authMode: "local", currentUser: publicUser(currentUser), accessScope: { role: currentUser.role, domain: currentUser.domain } }); return true; }
   if (req.method === 'GET' && pathname === '/api/episodes/previews') {
     const requested = new Set(String(url.searchParams.get('assetIds') || '').split(',').map(value => value.trim()).filter(Boolean));
     const assets = visible.assets.filter(asset => (isHdf5SequenceAsset(asset) || isUmiSessionAsset(asset)) && typeAllowed(currentUser, asset.type) && (!requested.size || requested.has(asset.id)));
@@ -2910,7 +3049,6 @@ async function handleApi(req, res, pathname, url) {
     const payload = Buffer.from(JSON.stringify(report, null, 2)); res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Content-Length": payload.length, "Content-Disposition": `attachment; filename="${safeName(gate.name)}-acceptance-report.json"`, "Cache-Control": "no-store" }); res.end(payload); return true;
   }
   if (req.method === "GET" && pathname === "/api/bundles") { sendJson(res, 200, { ok: true, bundles: bundleList(state, currentUser), accessScope: currentUser.domain }); return true; }
-  if (req.method === "GET" && pathname === "/api/assets") { sendJson(res, 200, { ok: true, assets: visible.assets, accessScope: currentUser.domain }); return true; }
   if (req.method === "GET" && pathname === "/api/tasks") { sendJson(res, 200, { ok: true, tasks: visible.tasks, accessScope: currentUser.domain }); return true; }
   const taskReportRoute = /^\/api\/tasks\/([^/]+)\/report$/.exec(pathname);
   if (req.method === "GET" && taskReportRoute) {
@@ -3422,6 +3560,34 @@ async function handleApi(req, res, pathname, url) {
     }
     if (pathname === "/api/notifications/read") { state.notificationsReadAt = new Date().toISOString(); writeState(state); sendJson(res, 200, { ok: true, notificationsReadAt: state.notificationsReadAt }); return true; }
     if (pathname === "/api/qc/run") { const ids = selectQcTargets(state, body.scope, body.model, body.targetIds).filter(asset => typeAllowed(currentUser, asset.type)).map(asset => asset.id); await inspectProductionAssets(state, ids, req.progress); const batch = runQc(state, body, currentUser, operationStartedAt); writeState(state); sendJson(res, 201, { ok: true, batch, runs: state.runs, assets: state.assets.filter(item => !item.isDemo && typeAllowed(currentUser, item.type)), issues: state.issues.filter(item => isProductionLinkedRecord(state, item) && typeAllowed(currentUser, item.type)) }); return true; }
+    if (pathname === "/api/provenance/umi-upgrade") {
+      const requested = new Set((Array.isArray(body.assetIds) ? body.assetIds : []).map(String));
+      const targets = state.assets.filter(asset => isUmiSessionAsset(asset) && asset.serverFile?.provenanceVersion !== 'content-sha256-v1' && (!requested.size || requested.has(asset.id)));
+      if (!targets.length) { sendJson(res, 200, { ok: true, upgraded: 0, assets: [], message: '没有需要升级的 UMI 溯源清单' }); return true; }
+      const targetIds = new Set(targets.map(asset => asset.id)), historical = new Date().toISOString();
+      for (const job of state.exports || []) {
+        if (!(job.assetIds || []).some(id => targetIds.has(id))) continue;
+        job.historicalSourceFingerprints = [...new Set([...(job.historicalSourceFingerprints || []), deliverySourceFingerprint(state, job)])];
+        job.provenanceUpgradeAt = historical;
+      }
+      const results = await upgradeUmiProvenance(targets.map(asset => ({ id: asset.id, name: asset.name, storedName: asset.serverFile.storedName })), uploadDir, req.progress);
+      const byId = new Map(results.map(result => [result.assetId, result])), bundleIds = new Set();
+      let upgraded = 0;
+      for (const asset of targets) {
+        const result = byId.get(asset.id);
+        if (!result) continue;
+        asset.serverFile = { ...asset.serverFile, sha256: result.fingerprint, metadataFingerprint: result.metadataFingerprint, provenanceVersion: result.provenanceVersion, provenanceUpgradedAt: new Date().toISOString() };
+        asset.status = '待质检'; asset.score = 0; asset.lastQcAt = ''; asset.qcBatchId = '';
+        asset.inspection = { ...(asset.inspection || {}), production: { ...(asset.inspection?.production || {}), error: 'UMI 溯源清单已升级为逐文件 SHA-256，需要重新质检' } };
+        asset.updatedAt = new Date().toISOString();
+        if (asset.bundleId) bundleIds.add(asset.bundleId);
+        upgraded++;
+      }
+      if (bundleIds.size) reopenAcceptance(state, bundleIds, 'UMI 溯源清单升级为逐文件 SHA-256，原验收需重新质检');
+      audit(state, '升级 UMI 溯源清单', '平台迁移', `${upgraded} 个 Episode 改为逐文件 SHA-256`, currentUser.name);
+      writeState(state);
+      sendJson(res, 201, { ok: true, upgraded, assets: targets.map(asset => ({ id: asset.id, sha256: asset.serverFile.sha256, fileCount: asset.serverFile.fileCount })), bundles: bundleList(state, currentUser) }); return true;
+    }
     if (pathname === "/api/qc") { sendError(res, 410, "请通过 /api/qc/run 执行服务端质检"); return true; }
     if (pathname === "/api/assets/lerobot-deep-check") {
       const requestedIds = Array.isArray(body.assetIds) ? [...new Set(body.assetIds.map(String))].slice(0, 200) : [];
@@ -3563,6 +3729,13 @@ if (createdEpisodeTasks.length || rebuiltExportManifests || reopenedLegacyBatche
 }
 taskQueue = new TaskQueue(getStore(), executeQueuedJob);
 taskQueue.schedule();
+const startupAuth = readAuth();
+const legacyUmiAssets = startupState.assets.filter(asset => isUmiSessionAsset(asset) && asset.serverFile?.provenanceVersion !== 'content-sha256-v1');
+const provenanceOwner = startupAuth.users.find(user => user.id === startupAuth.ownerId && user.status === '正常') || startupAuth.users.find(user => user.role === '数据治理负责人' && user.status === '正常');
+if (legacyUmiAssets.length && provenanceOwner) {
+  const job = taskQueue.enqueue('provenance', { assetIds: legacyUmiAssets.map(asset => asset.id) }, provenanceOwner);
+  console.log(`已排队 UMI 溯源升级：${legacyUmiAssets.length} 个 Episode · ${job.id}`);
+}
 const server = http.createServer(async (req, res) => {
   try {
   let url; try { url = new URL(req.url, `http://${req.headers.host || "localhost"}`); } catch { sendError(res, 400, "非法 URL"); return; }
@@ -3583,10 +3756,12 @@ const server = http.createServer(async (req, res) => {
     const extension = path.extname(file).toLowerCase(), etag = `W/"${data.length}-${Math.floor(fs.statSync(file).mtimeMs)}"`;
     if (String(req.headers['if-none-match'] || '') === etag) { res.writeHead(304, { ETag: etag }); res.end(); return; }
     const compressible = ['.js', '.css', '.html', '.json'].includes(extension) && data.length >= 1024 && /gzip/i.test(String(req.headers['accept-encoding'] || ''));
-    const body = compressible ? zlib.gzipSync(data, { level: 6 }) : data;
-    const headers = { 'Content-Type': mime[extension] || 'application/octet-stream', 'Cache-Control': requestPath === '/index.html' ? 'no-cache' : 'public, max-age=300, must-revalidate', 'ETag': etag, 'Content-Length': body.length, 'Vary': 'Accept-Encoding' };
-    if (compressible) headers['Content-Encoding'] = 'gzip';
-    res.writeHead(200, headers); res.end(body);
+    const writeBody = body => {
+      const headers = securityHeaders({ 'Content-Type': mime[extension] || 'application/octet-stream', 'Cache-Control': requestPath === '/index.html' ? 'no-cache' : 'public, max-age=300, must-revalidate', 'ETag': etag, 'Content-Length': body.length, 'Vary': 'Accept-Encoding', ...(compressible ? { 'Content-Encoding': 'gzip' } : {}), ...(extension === '.html' ? { 'Content-Security-Policy': PAGE_SECURITY_POLICY } : {}) });
+      res.writeHead(200, headers); res.end(body);
+    };
+    if (compressible) zlib.gzip(data, { level: 6 }, (error, compressed) => writeBody(error ? data : compressed));
+    else writeBody(data);
   });
   } catch (error) { console.error(error.stack); if (!res.headersSent) sendError(res, error.status || 503, error.message || "平台存储或服务异常"); else res.destroy(); }
 });

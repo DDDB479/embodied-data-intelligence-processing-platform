@@ -24,8 +24,49 @@ function normalizeRelative(value) {
   return String(value || '').replaceAll('\\', '/');
 }
 
+function sha256(value) {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function sha256File(filePath) {
+  const hash = crypto.createHash('sha256');
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  const descriptor = fs.openSync(filePath, 'r');
+  try {
+    let bytesRead;
+    while ((bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, bytesRead));
+  } finally {
+    fs.closeSync(descriptor);
+  }
+  return hash.digest('hex');
+}
+
+function metadataFingerprint(files) {
+  return sha256(JSON.stringify(files.map(file => [file.relativePath, file.size, file.mtimeMs])));
+}
+
 function fingerprint(files) {
-  return crypto.createHash('sha256').update(JSON.stringify(files.map(file => [file.relativePath, file.size, file.mtimeMs]))).digest('hex');
+  if (files.every(file => /^[a-f0-9]{64}$/.test(String(file.sha256 || '')))) {
+    return sha256(JSON.stringify(files.map(file => [file.relativePath, file.size, file.sha256])));
+  }
+  return metadataFingerprint(files);
+}
+
+function scanSessionFiles(sourceDirectory, options = {}) {
+  const files = [];
+  function walk(current) {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((left, right) => naturalCompare(left.name, right.name))) {
+      if (entry.name.startsWith('.')) continue;
+      const absolutePath = path.join(current, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) { walk(absolutePath); continue; }
+      if (!entry.isFile()) continue;
+      const stat = fs.statSync(absolutePath), relativePath = normalizeRelative(path.relative(sourceDirectory, absolutePath));
+      files.push({ relativePath, sourceRelativePath: relativePath, absolutePath, role: fileRole(relativePath), size: stat.size, mtimeMs: Math.trunc(stat.mtimeMs), ...(options.hashContent === false ? {} : { sha256: sha256File(absolutePath) }) });
+    }
+  }
+  walk(sourceDirectory);
+  return files;
 }
 
 function fileRole(relativePath) {
@@ -55,18 +96,7 @@ function inspectSession(directory) {
     if (!fs.statSync(absolutePath, { throwIfNoEntry: false })?.isFile()) throw new Error(`UMI session is missing ${relativePath}: ${sourceDirectory}`);
     required[role] = absolutePath;
   }
-  const files = [];
-  function walk(current) {
-    for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((left, right) => naturalCompare(left.name, right.name))) {
-      if (entry.name.startsWith('.')) continue;
-      const absolutePath = path.join(current, entry.name);
-      if (entry.isDirectory()) { walk(absolutePath); continue; }
-      if (!entry.isFile()) continue;
-      const stat = fs.statSync(absolutePath), relativePath = normalizeRelative(path.relative(sourceDirectory, absolutePath));
-      files.push({ relativePath, sourceRelativePath: relativePath, absolutePath, role: fileRole(relativePath), size: stat.size, mtimeMs: Math.trunc(stat.mtimeMs) });
-    }
-  }
-  walk(sourceDirectory);
+  const files = scanSessionFiles(sourceDirectory, { hashContent: true });
   const metadata = readJson(required.metadata), ui = readJson(required.uiMetadata);
   const taskName = String(ui.task_name || metadata?.config?.project_config_snapshot?.capture?.task_name || '').trim();
   return {
@@ -83,6 +113,7 @@ function inspectSession(directory) {
     fileCount: files.length,
     totalBytes: files.reduce((sum, file) => sum + file.size, 0),
     fingerprint: fingerprint(files),
+    metadataFingerprint: metadataFingerprint(files),
     required,
     files,
   };
@@ -130,8 +161,9 @@ function buildUmiManifest(scan, session, metadata = {}) {
     fileCount: session.fileCount,
     totalBytes: session.totalBytes,
     fingerprint: session.fingerprint,
+    metadataFingerprint: session.metadataFingerprint,
     required: Object.fromEntries(Object.entries(session.required).map(([role, file]) => [role, normalizeRelative(path.relative(scan.rootPath, file))])),
-    files: session.files.map(file => ({ relativePath: file.relativePath, sourceRelativePath: normalizeRelative(path.relative(scan.rootPath, file.absolutePath)), role: file.role, size: file.size, mtimeMs: file.mtimeMs })),
+    files: session.files.map(file => ({ relativePath: file.relativePath, sourceRelativePath: normalizeRelative(path.relative(scan.rootPath, file.absolutePath)), role: file.role, size: file.size, mtimeMs: file.mtimeMs, sha256: file.sha256 })),
   };
 }
 
@@ -146,9 +178,35 @@ function readUmiManifest(manifestPath) {
     const stat = fs.statSync(absolutePath);
     return { ...item, absolutePath, size: stat.size, mtimeMs: Math.trunc(stat.mtimeMs) };
   });
-  const currentFingerprint = fingerprint(members.map(item => ({ relativePath: item.relativePath, size: item.size, mtimeMs: item.mtimeMs })));
+  const sessionDirectory = path.resolve(manifest.directory || path.dirname(members[0].absolutePath));
+  if (sessionDirectory !== sourceRoot && !sessionDirectory.startsWith(sourceRoot + path.sep)) throw new Error('UMI Session directory escapes source root');
+  const actual = scanSessionFiles(sessionDirectory, { hashContent: false });
+  const expectedNames = new Set(members.map(item => item.relativePath));
+  const actualNames = new Set(actual.map(item => item.relativePath));
+  const missingFiles = [...expectedNames].filter(name => !actualNames.has(name));
+  const extraFiles = [...actualNames].filter(name => !expectedNames.has(name));
+  const actualMetadataFingerprint = metadataFingerprint(actual);
+  const expectedMetadataFingerprint = manifest.metadataFingerprint || manifest.fingerprint;
+  const changed = missingFiles.length > 0 || extraFiles.length > 0 || actualMetadataFingerprint !== expectedMetadataFingerprint;
+  const currentFingerprint = changed ? actualMetadataFingerprint : (manifest.fingerprint || fingerprint(members));
   const required = Object.fromEntries(Object.entries(manifest.required || {}).map(([role, relativePath]) => [role, path.resolve(sourceRoot, ...normalizeRelative(relativePath).split('/'))]));
-  return { ...manifest, sourceRoot, file, members, required, currentFingerprint, changed: currentFingerprint !== manifest.fingerprint };
+  return { ...manifest, sourceRoot, directory: sessionDirectory, file, members, required, currentFingerprint, actualMetadataFingerprint, missingFiles, extraFiles, changed };
 }
 
-module.exports = { UMI_PROFILE, REQUIRED_FILES, naturalCompare, scanUmiRoot, buildUmiManifest, readUmiManifest };
+function upgradeUmiManifest(manifestPath) {
+  const file = path.resolve(manifestPath), manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (manifest.profile !== UMI_PROFILE || !manifest.directory) throw new Error('UMI Session manifest is invalid');
+  const session = inspectSession(manifest.directory);
+  session.episodeIndex = Number(manifest.episodeIndex || 0);
+  const rebuilt = buildUmiManifest({ profile: UMI_PROFILE, rootPath: path.resolve(manifest.sourceRoot) }, session, { assetId: manifest.assetId, bundleId: manifest.bundleId });
+  const upgraded = { ...manifest, ...rebuilt };
+  upgraded.provenanceVersion = 'content-sha256-v1';
+  upgraded.upgradedAt = new Date().toISOString();
+  upgraded.previousFingerprint = manifest.fingerprint || null;
+  const staging = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(staging, JSON.stringify(upgraded, null, 2), 'utf8');
+  fs.renameSync(staging, file);
+  return { fingerprint: upgraded.fingerprint, metadataFingerprint: upgraded.metadataFingerprint, provenanceVersion: upgraded.provenanceVersion, fileCount: upgraded.fileCount, frameCount: upgraded.frameCount, totalBytes: upgraded.totalBytes, previousFingerprint: upgraded.previousFingerprint };
+}
+
+module.exports = { UMI_PROFILE, REQUIRED_FILES, naturalCompare, metadataFingerprint, fingerprint, scanUmiRoot, buildUmiManifest, readUmiManifest, upgradeUmiManifest };

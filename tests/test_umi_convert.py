@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -34,7 +35,7 @@ class UmiConversionTests(unittest.TestCase):
                     'sessionId': 'session_00001',
                     'instruction': 'insert the cable connector',
                     'required': {key: str(path) for key, path in required.items()},
-                    'files': [{'path': str(path), 'role': key, 'size': path.stat().st_size} for key, path in required.items()],
+                    'files': [{'path': str(path), 'relativePath': path.relative_to(session).as_posix(), 'role': key, 'size': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()} for key, path in required.items()],
                 }],
             }), encoding='utf-8')
             output, archive, report_path = root / 'dataset', root / 'dataset.zip', root / 'report.json'
@@ -43,6 +44,7 @@ class UmiConversionTests(unittest.TestCase):
             self.assertEqual(report['formatVersion'], 'v3.0')
             self.assertEqual(report['episodes'], 1)
             self.assertEqual(report['frames'], 12)
+            self.assertTrue(report['sourceNumericConsistency']['checked'])
             self.assertEqual(report['officialVerification']['status'], 'passed')
             self.assertEqual(report['officialVerification']['officialLerobotVersion'], '0.4.4')
             checked = verify(archive, 'lerobot')
@@ -50,6 +52,9 @@ class UmiConversionTests(unittest.TestCase):
             self.assertEqual(checked['episodes'], 1)
             self.assertEqual(checked['frames'], 12)
             self.assertEqual(checked['officialVerification'], 'passed')
+            source_index = json.loads((output / 'umi-source-index.json').read_text(encoding='utf-8'))
+            self.assertNotIn(str(root), json.dumps(source_index, ensure_ascii=False))
+            self.assertEqual(source_index['schemaVersion'], 2)
 
 
 if __name__ == '__main__':

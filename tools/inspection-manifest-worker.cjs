@@ -38,6 +38,11 @@ try {
       });
     } else if (asset.format === 'UMI_SESSION' || asset.serverFile?.mode === 'external-umi-session') {
       const session = umiData.readUmiManifest(sourcePath);
+      if (session.changed) {
+        const changes = [...session.missingFiles.map(name => `缺失 ${name}`), ...session.extraFiles.map(name => `新增 ${name}`)];
+        throw new Error(`UMI Episode ${asset.relativePath || asset.name} 文件集合或元数据已变化${changes.length ? `：${changes.slice(0, 10).join('、')}` : ''}`);
+      }
+      if (asset.serverFile?.provenanceVersion !== 'content-sha256-v1' || session.members.some(member => !/^[a-f0-9]{64}$/.test(String(member.sha256 || '')))) throw new Error(`UMI Episode ${asset.relativePath || asset.name} 的清单尚未升级为逐文件 SHA-256`);
       fingerprints[asset.id] = session.currentFingerprint;
       frames.push({ id: asset.id, count: Number(asset.frameCount || asset.serverFile?.fileCount || 1), umi: true });
       inspectionAssets.push({
@@ -56,7 +61,7 @@ try {
           canProcess: session.canProcess,
           captureStatus: session.captureStatus,
           required: session.required,
-          files: session.members.map(member => ({ path: member.absolutePath, relativePath: member.sourceRelativePath, role: member.role, size: member.size })),
+          files: session.members.map(member => ({ path: member.absolutePath, relativePath: member.sourceRelativePath, role: member.role, size: member.size, sha256: member.sha256 })),
         },
       });
     } else {

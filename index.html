@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>具身数据中台 · 数据质量管控平台</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
   <style>
     :root{--nav:#13233f;--nav-2:#1d3b69;--bg:#f4f7fb;--surface:#fff;--line:#e6ebf2;--text:#172033;--muted:#728096;--primary:#1d6fe8;--primary-soft:#eaf2ff;--green:#159a70;--green-soft:#e6f7f1;--amber:#d88912;--amber-soft:#fff4df;--red:#dd5360;--red-soft:#fff0f1;--purple:#7559d5;--shadow:0 10px 30px rgba(19,35,63,.07);font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
     *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-size:14px}button,input,select{font:inherit}button{cursor:pointer}svg{display:block}
@@ -64,7 +65,7 @@
   <div class="modal" id="actionModal"><div class="modal-card"><div class="drawer-head"><h3 id="actionModalTitle">新建操作</h3><button class="close" id="actionModalClose"><i data-lucide="x"></i></button></div><form class="modal-body" id="actionForm"><div id="actionFields"></div><div class="modal-foot" style="margin:18px -18px -18px"><button type="button" class="btn" id="actionCancel">取消</button><button type="submit" class="btn primary" id="actionSubmit">保存</button></div></form></div></div>
   <input id="dataImportInput" type="file" hidden multiple accept=".json,.jsonl,.csv,.parquet,.mcap,.bag,.h5,.hdf5,.npz,.yaml,.yml,.toml,.mp4,.mov,.webm,.avi,.jpg,.jpeg,.png,.zip" />
   <div class="toast" id="toast"></div>
-  <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js"></script>
+  <script src="assets/lucide.min.js?v=20261124-v1"></script>
   <script>
     if(new URLSearchParams(location.search).has('reset-demo')){localStorage.removeItem('embodiedDataAssets');localStorage.removeItem('embodiedCaptureTasks');history.replaceState(null,'',location.pathname)}
     if(location.hash==='#reset-demo'){['embodiedDataAssets','embodiedCaptureTasks','qualityRules','datasets','trainingJobs','members','platformSettings'].forEach(key=>localStorage.removeItem(key));history.replaceState(null,'',location.pathname)}
@@ -163,6 +164,6 @@
     };
   </script>
       <script src="assets/import-detection.js?v=20261113-v1"></script>
-      <script src="assets/extensions.js?v=20261117-v74"></script>
+      <script src="assets/extensions.js?v=20261124-v75"></script>
 </body>
 </html>

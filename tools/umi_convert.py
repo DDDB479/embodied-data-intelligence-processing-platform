@@ -109,6 +109,63 @@ def load_episode_arrays(required: dict):
     return rgb_time, state, action
 
 
+def verify_episode_sources(episode: dict) -> list[dict]:
+    verified = []
+    for file_record in episode.get('files') or []:
+        file_path = Path(str(file_record.get('path') or ''))
+        expected = str(file_record.get('sha256') or '').strip()
+        if not file_path.is_file():
+            raise FileNotFoundError(f'UMI source file is missing: {file_record.get("relativePath") or file_path.name}')
+        if not expected:
+            raise ValueError(f'UMI source file has no SHA-256 provenance: {file_record.get("relativePath") or file_path.name}')
+        actual = digest(file_path)
+        if actual != expected:
+            raise ValueError(f'UMI source SHA-256 changed: {file_record.get("relativePath") or file_path.name}')
+        verified.append({
+            'relativePath': str(file_record.get('relativePath') or file_path.name).replace('\\', '/').strip('/'),
+            'role': file_record.get('role') or None, 'size': int(file_record.get('size') or file_path.stat().st_size), 'sha256': actual,
+        })
+    return verified
+
+
+UMI_NUMERIC_FIELDS = ('observation.state', 'action', 'source.timestamp_ms')
+
+
+def verify_numeric_consistency(output: Path, expectations: dict[tuple[int, int], dict]) -> dict:
+    import numpy as np
+    import pyarrow.parquet as pq
+
+    data_files = sorted((output / 'data').rglob('*.parquet'))
+    if not data_files:
+        raise ValueError('UMI LeRobot output has no Parquet data files')
+    seen = set()
+    mismatches = []
+    for file in data_files:
+        table = pq.read_table(file, columns=['episode_index', 'frame_index', *UMI_NUMERIC_FIELDS]).to_pydict()
+        for index, (episode_index, frame_index) in enumerate(zip(table['episode_index'], table['frame_index'])):
+            key = (int(episode_index), int(frame_index))
+            expected = expectations.get(key)
+            if expected is None or key in seen:
+                mismatches.append({'episode_index': key[0], 'frame_index': key[1], 'field': 'row', 'message': '输出存在未知或重复帧'})
+                continue
+            seen.add(key)
+            for field in UMI_NUMERIC_FIELDS:
+                actual = np.asarray(table[field][index], dtype=np.float32).reshape(-1)
+                wanted = np.asarray(expected[field], dtype=np.float32).reshape(-1)
+                if actual.shape != wanted.shape or not np.allclose(actual, wanted, rtol=0, atol=1e-6):
+                    mismatches.append({'episode_index': key[0], 'frame_index': key[1], 'field': field, 'message': 'UMI 源值与输出 Parquet 不一致'})
+                    if len(mismatches) >= 20:
+                        break
+        if len(mismatches) >= 20:
+            break
+    missing = len(expectations) - len(seen)
+    if missing:
+        mismatches.append({'field': 'row', 'message': f'输出缺少 {missing} 个 UMI 帧'})
+    if mismatches:
+        raise ValueError(f'UMI 源数值与输出不一致：{json.dumps(mismatches[:20], ensure_ascii=False)}')
+    return {'checked': True, 'frameCount': len(expectations), 'fields': list(UMI_NUMERIC_FIELDS), 'mismatches': 0}
+
+
 def build_dataset(manifest: dict, output: Path):
     import av
     import numpy as np
@@ -136,12 +193,13 @@ def build_dataset(manifest: dict, output: Path):
     )
     total_frames = sum(len(read_csv(episode['required']['rgbTimestamps'])) for episode in episodes)
     completed = 0
-    episode_records, annotation_lines, source_records, camera_records = [], [], [], []
+    episode_records, annotation_lines, source_records, camera_records, numeric_expectations = [], [], [], [], {}
     for output_index, episode in enumerate(episodes):
         instruction = str(episode.get('instruction') or '').strip()
         if not instruction:
             raise ValueError(f'Episode {episode.get("episodeIndex")} has no approved instruction')
         required = episode['required']
+        verified_sources = verify_episode_sources(episode)
         rgb_time, state, action = load_episode_arrays(required)
         video_info = inspect_video(Path(required['video']))
         if abs(video_info['fps'] - fps) > 0.05 or video_info['width'] != first_video['width'] or video_info['height'] != first_video['height']:
@@ -152,13 +210,19 @@ def build_dataset(manifest: dict, output: Path):
                 if frame_index >= len(rgb_time):
                     raise ValueError(f'Episode {episode.get("episodeIndex")} video has more frames than RGB timestamps')
                 image = decoded.to_ndarray(format='rgb24')
+                timestamp_ms = np.asarray([(rgb_time[frame_index] - rgb_time[0]) / 1e6], dtype=np.float32)
                 dataset.add_frame({
                     'task': instruction,
                     'observation.state': state[frame_index],
                     'action': action[frame_index],
-                    'source.timestamp_ms': np.asarray([(rgb_time[frame_index] - rgb_time[0]) / 1e6], dtype=np.float32),
+                    'source.timestamp_ms': timestamp_ms,
                     CAMERA_KEY: image,
                 })
+                numeric_expectations[(output_index, frame_index)] = {
+                    'observation.state': np.asarray(state[frame_index], dtype=np.float32),
+                    'action': np.asarray(action[frame_index], dtype=np.float32),
+                    'source.timestamp_ms': timestamp_ms,
+                }
                 frame_count += 1
                 completed += 1
                 if completed % 100 == 0 or completed == total_frames:
@@ -168,11 +232,14 @@ def build_dataset(manifest: dict, output: Path):
         dataset.save_episode(parallel_encoding=False)
         episode_records.append({'episode_index': output_index, 'source_session': episode.get('sessionId'), 'length': frame_count, 'instruction': instruction})
         annotation_lines.append({'episode_index': output_index, 'instruction': instruction})
-        source_records.append({'episodeIndex': output_index, 'sourceEpisodeIndex': int(episode.get('episodeIndex', output_index)), 'sessionId': episode.get('sessionId'), 'files': episode.get('files', [])})
-        camera_records.append({'episodeIndex': output_index, 'required': required})
+        source_records.append({'episodeIndex': output_index, 'sourceEpisodeIndex': int(episode.get('episodeIndex', output_index)), 'sessionId': episode.get('sessionId'), 'files': verified_sources})
+        required_by_absolute = {str(Path(record.get('path')).resolve()): str(record.get('relativePath') or Path(record.get('path')).name).replace('\\', '/').strip('/') for record in episode.get('files', [])}
+        camera_records.append({'episodeIndex': output_index, 'required': {role: required_by_absolute.get(str(Path(path).resolve()), Path(path).name) for role, path in required.items()}})
+    dataset.finalize()
+    numeric_consistency = verify_numeric_consistency(output, numeric_expectations)
     (output / 'annotations.jsonl').write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in annotation_lines), encoding='utf-8')
-    (output / 'umi-source-index.json').write_text(json.dumps({'schemaVersion': 1, 'profile': 'umi-session-v1', 'fps': fps, 'episodes': episode_records, 'sourceFiles': source_records, 'source': camera_records}, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
-    return {'episodes': len(episode_records), 'frames': completed, 'fps': fps_value, 'cameras': [CAMERA_KEY], 'annotations': annotation_lines}
+    (output / 'umi-source-index.json').write_text(json.dumps({'schemaVersion': 2, 'profile': 'umi-session-v1', 'fps': fps, 'episodes': episode_records, 'sourceFiles': source_records, 'source': camera_records}, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
+    return {'episodes': len(episode_records), 'frames': completed, 'fps': fps_value, 'cameras': [CAMERA_KEY], 'annotations': annotation_lines, 'sourceNumericConsistency': numeric_consistency}
 
 
 def write_inventory(root: Path):

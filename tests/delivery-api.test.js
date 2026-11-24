@@ -71,6 +71,14 @@ test('V6 converts one accepted batch to three verified downloadable formats', { 
       assert.equal(partial.headers['content-range'], `bytes 0-31/${output.archiveBytes}`);
       assert.equal(partial.headers.etag, `"${output.archiveSha256}"`);
       assert.deepEqual(partial.body, download.body.subarray(0, 32));
+      if (format === 'mcap') {
+        const originalArchive = fs.readFileSync(output.archive), tamperedArchive = Buffer.from(originalArchive);
+        tamperedArchive[tamperedArchive.length - 1] ^= 0xff;
+        fs.writeFileSync(output.archive, tamperedArchive);
+        assert.equal((await request('GET', `/api/exports/${id}/package?format=${format}`, null, cookie)).status, 409);
+        fs.writeFileSync(output.archive, originalArchive);
+        assert.equal((await request('GET', `/api/exports/${id}/package?format=${format}`, null, cookie)).status, 200);
+      }
       const duplicate = await request('POST', '/api/exports/convert', { id, format }, cookie);
       assert.equal(duplicate.status, 200); assert.equal(duplicate.body.duplicate, true);
     }
