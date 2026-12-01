@@ -59,3 +59,29 @@ test('content hashes change with same size and mtime, and added frames are detec
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('manifest verification is independent of filesystem enumeration order', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hdf5-sequence-order-'));
+  const originalReaddir = fs.readdirSync;
+  try {
+    const episode = path.join(root, '68');
+    fs.mkdirSync(episode);
+    for (const name of ['0', '1', '10', '11', '2', '3', '4', '5', '6', '7', '8', '9']) {
+      fs.writeFileSync(path.join(episode, `${name}.hdf5`), Buffer.from(`frame-${name}`));
+    }
+    const scan = scanHdf5SequenceRoot(root);
+    const manifestPath = path.join(root, 'episode.json');
+    fs.writeFileSync(manifestPath, JSON.stringify(buildSequenceManifest(scan, scan.episodes[0], { assetId: 'A', bundleId: 'B' })));
+
+    fs.readdirSync = function readdirReversed(target, options) {
+      const entries = originalReaddir.call(fs, target, options);
+      return options?.withFileTypes ? [...entries].reverse() : entries;
+    };
+    const loaded = readSequenceManifest(manifestPath);
+    assert.equal(loaded.changed, false);
+    assert.deepEqual(loaded.members.map(member => member.relativePath), ['0.hdf5', '1.hdf5', '2.hdf5', '3.hdf5', '4.hdf5', '5.hdf5', '6.hdf5', '7.hdf5', '8.hdf5', '9.hdf5', '10.hdf5', '11.hdf5']);
+  } finally {
+    fs.readdirSync = originalReaddir;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

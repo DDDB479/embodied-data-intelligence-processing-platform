@@ -1,6 +1,6 @@
 # 旧版本升级指南
 
-当前稳定版本为 `v3.6.4`，上一发布源码快照为 `1fb00bd`。本次升级增加了 UMI Session 接入、逐文件内容溯源、HDF5 与 UMI 原生 LeRobot 交付、状态分页与摘要接口、交付包下载前完整性复核，以及统一安全响应头。平台界面已同步更新，当前截图见 [SCREENSHOTS.md](SCREENSHOTS.md)。
+当前稳定版本为 `v3.6.5`，上一发布源码快照为 `1fb00bd`。本次升级增加了 UMI Session 接入、逐文件内容溯源、HDF5 与 UMI 原生 LeRobot 交付、状态分页与摘要接口、交付包下载前完整性复核，以及统一安全响应头。`v3.6.5` 同时修复了 Windows/exFAT 目录枚举顺序造成的 HDF5 源清单误报。平台界面已同步更新，当前截图见 [SCREENSHOTS.md](SCREENSHOTS.md)。
 
 ## 会保留什么
 
@@ -54,7 +54,7 @@ git pull --ff-only origin main
 
 ## 更新后检查
 
-1. 打开 `http://localhost:4173/health`，确认 `version` 为 `3.6.4`。
+1. 打开 `http://localhost:4173/health`，确认 `version` 为 `3.6.5`。
 2. 登录平台，确认原有业务记录、任务和已验收批次仍在。
 3. 打开一个原有 HDF5 或 UMI 批次，确认源文件清单和 Episode 数量没有变化。
 4. 运行一次标准质检。

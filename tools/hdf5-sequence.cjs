@@ -149,7 +149,8 @@ function readSequenceManifest(manifestPath) {
       const absolutePath = path.join(episodeDirectory, entry.name);
       const stat = fs.statSync(absolutePath);
       return { relativePath: entry.name, absolutePath, size: stat.size, mtimeMs: Math.trunc(stat.mtimeMs) };
-    }).filter(file => file.size > 0);
+    }).filter(file => file.size > 0)
+    .sort((left, right) => naturalCompare(left.relativePath, right.relativePath));
   const actualNames = new Set(actual.map(file => file.relativePath));
   const missingFiles = [...expectedNames].filter(name => !actualNames.has(name));
   const extraFiles = [...actualNames].filter(name => !expectedNames.has(name));
