@@ -19,4 +19,8 @@ test('frontend exposes responsive, keyboard and filter feedback controls', () =>
   assert.match(extensions, /\['active','执行中 \/ 排队'\]/);
   assert.match(styles, /\.ext-kpi\.kpi-filter/);
   assert.match(styles, /\.pagination-result/);
+  assert.match(extensions, /\/signals\?maxPoints=1600/);
+  assert.match(extensions, /State \/ Action 数值轨迹/);
+  assert.match(extensions, /质量分数分布/);
+  assert.match(styles, /\.qc-score-summary/);
 });

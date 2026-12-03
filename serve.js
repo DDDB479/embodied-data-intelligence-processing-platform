@@ -247,13 +247,14 @@ const ENGINE_OPERATORS = [
 ];
 const DEEP_FORMATS = ["HDF5", "H5", "HDF5_SEQUENCE", "MCAP", "PARQUET", "ZIP", "LEROBOT"];
 const VIDEO_FORMATS = ["MP4", "MOV", "WEBM", "AVI"];
-const SERVICE_VERSION = "3.6.6";
+const SERVICE_VERSION = "3.7.0";
 const OFFICIAL_LEROBOT_VERSION = "0.4.4";
 const TRAINING_DELIVERY_FORMAT = "LeRobot v3.0";
 const loginFailures = new Map();
 const activeDeliveryConversions = new Set();
 const LEROBOT_SCHEMA_SCRIPT = path.join(root, "tools", "lerobot_schema_check.py");
 const OFFICIAL_LEROBOT_SCRIPT = path.join(root, "tools", "official_lerobot.py");
+const EPISODE_SIGNALS_SCRIPT = path.join(root, "tools", "episode_signals.py");
 const EMBODIED_SOURCE_CANDIDATES = [
   process.env.EMBODIED_SOURCE_DIR,
   path.resolve(root, "..", "具身平台插件开发", "src"),
@@ -1902,6 +1903,24 @@ function previewStatusForAsset(asset) {
   return { assetId: asset.id, status: 'not_generated', message: '尚未生成预览' };
 }
 
+const episodeSignalCache = new Map();
+async function readEpisodeSignals(asset, maxPoints) {
+  const python = findLerobotPython();
+  if (!python) throw Object.assign(new Error('未找到可用于读取 Episode 数值信号的 Python 环境'), { status: 503 });
+  const kind = isUmiSessionAsset(asset) ? 'umi' : isHdf5SequenceAsset(asset) ? 'hdf5' : '';
+  if (!kind || !asset.serverFile?.storedName) throw Object.assign(new Error('当前 Episode 不支持数值信号分析'), { status: 415 });
+  const cacheKey = `${asset.id}:${kind}:${asset.serverFile.sha256 || asset.serverFile.metadataFingerprint || ''}:${maxPoints}`;
+  if (episodeSignalCache.has(cacheKey)) return episodeSignalCache.get(cacheKey);
+  const manifest = path.join(uploadDir, asset.serverFile.storedName);
+  if (!fs.existsSync(manifest)) throw Object.assign(new Error('Episode 清单不存在，请重新导入'), { status: 404 });
+  const { stdout } = await execFileAsync(python, ['-X', 'utf8', EPISODE_SIGNALS_SCRIPT, '--kind', kind, '--manifest', manifest, '--max-points', String(maxPoints)], { timeout: 600000, maxBuffer: 24 * 1024 * 1024, windowsHide: true });
+  const result = parseJsonOutput(stdout, 'Episode 数值信号任务');
+  if (result.ok !== true) throw Object.assign(new Error(result.error || 'Episode 数值信号读取失败'), { status: 422 });
+  episodeSignalCache.set(cacheKey, result);
+  while (episodeSignalCache.size > 32) episodeSignalCache.delete(episodeSignalCache.keys().next().value);
+  return result;
+}
+
 async function generateEpisodePreview(asset, progress = () => {}) {
   const cached = readPreviewCache(asset);
   if (cached?.status === 'ready') return cached;
@@ -3003,6 +3022,15 @@ async function handleApi(req, res, pathname, url) {
     });
     return true;
   }
+  const episodeSignalsRoute = /^\/api\/episodes\/([^/]+)\/signals$/.exec(pathname);
+  if (req.method === 'GET' && episodeSignalsRoute) {
+    const asset = state.assets.find(item => item.id === decodeURIComponent(episodeSignalsRoute[1]));
+    if (!asset || !typeAllowed(currentUser, asset.type)) { sendError(res, 404, 'Episode 不存在或无权访问'); return true; }
+    const requested = Number(url.searchParams.get('maxPoints') || 1600), maxPoints = Number.isFinite(requested) ? Math.min(5000, Math.max(100, Math.floor(requested))) : 1600;
+    try { sendJson(res, 200, await readEpisodeSignals(asset, maxPoints)); }
+    catch (error) { sendError(res, error.status || 422, error.message); }
+    return true;
+  }
   if (req.method === 'GET' && pathname === '/api/episodes/previews') {
     const requested = new Set(String(url.searchParams.get('assetIds') || '').split(',').map(value => value.trim()).filter(Boolean));
     const assets = visible.assets.filter(asset => (isHdf5SequenceAsset(asset) || isUmiSessionAsset(asset)) && typeAllowed(currentUser, asset.type) && (!requested.size || requested.has(asset.id)));
@@ -3743,7 +3771,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/health") {
     ensureStorage();
     const summary = healthStateSummary || summarizeStateForHealth(readState()), auth = readAuth(), embodiedPlugin = findEmbodiedInvocation(), officialLerobot = inspectOfficialLerobotRuntime();
-    sendJson(res, 200, { ok: true, service: "embodied-data-quality", version: SERVICE_VERSION, port, storage: "sqlite-wal", uploadMode: "resumable-chunks", importRollback: "resume-preserving-uploaded-files", serverDirectoryScan: "worker-thread", qualityManifestScan: "worker-thread", backgroundTasks: "durable-single-worker", storageReconcile: "enabled", qcEngine: "evidence-v3-embodied", embodiedPlugin: embodiedPlugin ? "available" : "missing", annotationUnit: "episode-auto-import-or-task-manual", annotationAutoImport: "annotations-jsonl-and-lerobot-metadata", importPresetDetection: "auto-with-manual-override", ingestionPolicy: "preset-specific-required-groups", hdf5ImportMode: "server-directory-episode-aggregation", hdf5SequencePreset: "matching-cable-frames-folder-as-episode", episodePreview: "on-demand-four-camera-h264-cache", previewConcurrency: 1, previewMaxWidth: 640, previewCache: "work/previews/asset/fingerprint", qcPolicy: "after-all-registered-originals-uploaded", assetDeleteScopes: "selection-bundle-folder", pipelineProgress: "upload-clean-qc-preview-annotation-conversion", stateCompaction: "closed-issues-and-qc-result-samples", uploadSessionRetention: 100, assetPageSize: 300, deliveryUnit: "episode-with-views", deliveryFormat: TRAINING_DELIVERY_FORMAT, deliveryFormats: [TRAINING_DELIVERY_FORMAT, "MCAP JSON + original videos", "Zarr v2"], deliveryConversion: "hdf5-sequence-native-or-official-lerobot-v3-loaded-and-dataloader-verified", officialLerobotRuntime: officialLerobot.status, officialLerobotVersion: officialLerobot.version, officialLerobotExpectedVersion: officialLerobot.expectedVersion, officialLerobotVerificationRequired: true, manifestPolicy: "one-per-batch", pipelineTemplate: "V6", pipelineV5Enabled: false, pipelineNodes: V6_WORKFLOW_GROUPS.reduce((sum, group) => sum + group.nodes.length, 0), engineOperators: engineOperatorCatalog(embodiedPlugin).map(item => ({ id: item.id, status: item.status })), workflowStages: WORKFLOW_STAGES.map(item => item.id), issueClosure: "server-evidence-required", productionWorkflow: "task-asset-acceptance", authMode: "local", accessControl: "role-domain-and-owner-grants", setupRequired: auth.users.length === 0, accounts: auth.users.length, ...summary });
+    sendJson(res, 200, { ok: true, service: "embodied-data-quality", version: SERVICE_VERSION, port, storage: "sqlite-wal", uploadMode: "resumable-chunks", importRollback: "resume-preserving-uploaded-files", serverDirectoryScan: "worker-thread", qualityManifestScan: "worker-thread", backgroundTasks: "durable-single-worker", storageReconcile: "enabled", qcEngine: "evidence-v3-embodied", embodiedPlugin: embodiedPlugin ? "available" : "missing", annotationUnit: "episode-auto-import-or-task-manual", annotationAutoImport: "annotations-jsonl-and-lerobot-metadata", importPresetDetection: "auto-with-manual-override", ingestionPolicy: "preset-specific-required-groups", hdf5ImportMode: "server-directory-episode-aggregation", hdf5SequencePreset: "matching-cable-frames-folder-as-episode", episodePreview: "on-demand-four-camera-h264-cache", episodeSignals: "state-action-numeric-v1", previewConcurrency: 1, previewMaxWidth: 640, previewCache: "work/previews/asset/fingerprint", qcPolicy: "after-all-registered-originals-uploaded", assetDeleteScopes: "selection-bundle-folder", pipelineProgress: "upload-clean-qc-preview-annotation-conversion", stateCompaction: "closed-issues-and-qc-result-samples", uploadSessionRetention: 100, assetPageSize: 300, deliveryUnit: "episode-with-views", deliveryFormat: TRAINING_DELIVERY_FORMAT, deliveryFormats: [TRAINING_DELIVERY_FORMAT, "MCAP JSON + original videos", "Zarr v2"], deliveryConversion: "hdf5-sequence-native-or-official-lerobot-v3-loaded-and-dataloader-verified", officialLerobotRuntime: officialLerobot.status, officialLerobotVersion: officialLerobot.version, officialLerobotExpectedVersion: officialLerobot.expectedVersion, officialLerobotVerificationRequired: true, manifestPolicy: "one-per-batch", pipelineTemplate: "V6", pipelineV5Enabled: false, pipelineNodes: V6_WORKFLOW_GROUPS.reduce((sum, group) => sum + group.nodes.length, 0), engineOperators: engineOperatorCatalog(embodiedPlugin).map(item => ({ id: item.id, status: item.status })), workflowStages: WORKFLOW_STAGES.map(item => item.id), issueClosure: "server-evidence-required", productionWorkflow: "task-asset-acceptance", authMode: "local", accessControl: "role-domain-and-owner-grants", setupRequired: auth.users.length === 0, accounts: auth.users.length, ...summary });
     return;
   }
   if (await handleApi(req, res, pathname, url)) return;

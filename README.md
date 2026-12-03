@@ -6,7 +6,7 @@
 
 **Windows 本地 / 局域网运行 · Node.js 服务端 · Python 数据转换 · V6 流程模板**
 
-**GitHub 稳定快照：`v3.6.6` · 2026-12-03 · 支持从 `1fb00bd` 快进升级**
+**GitHub 稳定快照：`v3.7.0` · 2026-12-03 · 支持从 `1fb00bd` 快进升级**
 
 [界面预览](#界面预览) · [本轮升级](#本轮升级) · [业务流程](#业务流程) · [快速开始](#快速开始) · [输出格式](#输出格式) · [升级旧版本](docs/UPGRADE.md) · [测试与证据](#测试与证据)
 
@@ -70,6 +70,9 @@ flowchart LR
 - **状态与完整性加固**：主状态按数据域裁剪并支持资产分页、轻量摘要；ZIP 下载前重新核对整包 SHA-256；外部源目录在备份清单中明确标记为未复制。
 - **HDF5 清单稳定性**：源目录校验使用自然文件顺序，不再受 Windows/exFAT 目录枚举顺序影响而误报文件变化。
 - **前端工作流优化**：提高表格与控件可读性，补齐焦点态和移动端适配；资产/Episode 显示当前筛选结果并可一键清除，任务中心 KPI 可直接筛选运行中或失败任务。
+- **Episode 数值审核**：HDF5 state/action 与 UMI Tracker 位姿可在 Episode 详情中查看；曲线、动作分段和四路视频共享时间游标，并显示 MAE、P95 误差和相关系数。
+- **UMI 坐标边界**：当前界面明确区分原始 VIVE Tracker 坐标与真实工具坐标；没有 Tracker→工具中心变换时，不伪造 Tool Frame。
+- **质量评分分析**：质检页按资产最新结果统计覆盖率、均值、P50、≥90 占比、耗时 P95 和分数分桶。
 - **前端与接口收紧**：图标本地化，页面/API/下载统一安全响应头；旧 UMI 清单可后台原地升级，不改变业务关联。
 - **数据兼容保留**：旧 SQLite 数据原位迁移；`work/`、`runtime/` 不参与源码更新；升级前可自动创建数据库备份。
 
@@ -262,7 +265,7 @@ UMI Session 同样记录逐文件 SHA-256；历史清单由后台溯源任务原
 | 官方加载、DataLoader、轨迹回读、缺视角 / 时间戳倒序拒绝 | [转换器测试](tests/test_delivery_convert.py)、[官方验证器](tools/official_lerobot.py) |
 | TeleUMI Session 聚合、时序质检、标注验收与 LeRobot v3.0 交付 | [UMI 导入测试](tests/umi-session-import.test.js)、[UMI 交付测试](tests/umi-session-delivery.test.js)、[UMI 转换器测试](tests/test_umi_convert.py) |
 
-2026-12-03 本地复核结果：**66 项 Node 测试 + 18 项 Python 测试通过**，常规 Python 环境中 2 项官方 LeRobot 交付测试按依赖条件跳过；官方 LeRobot 0.4.4 环境中的 HDF5/UMI→v3.0、源数值逐帧回读、路径脱敏和独立 ZIP 验包测试通过。测试与结构验证不代表具体训练效果已经验收。
+2026-12-03 本地复核结果：**66 项 Node 测试 + 20 项 Python 测试通过**，常规 Python 环境中 2 项官方 LeRobot 交付测试按依赖条件跳过；官方 LeRobot 0.4.4 环境中的 HDF5/UMI→v3.0、源数值逐帧回读、路径脱敏和独立 ZIP 验包测试通过。测试与结构验证不代表具体训练效果已经验收。
 
 ```powershell
 node --check serve.js

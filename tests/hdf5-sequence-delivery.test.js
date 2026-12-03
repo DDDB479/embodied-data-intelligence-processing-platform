@@ -89,6 +89,13 @@ for index, timestamp in enumerate([0, 50, 100]):
     const previewThumb = await request(port, 'GET', `/api/episodes/${assetIds[0]}/preview/middle.jpg`, null, cookie);
     assert.equal(previewThumb.status, 200);
     assert.equal(previewThumb.headers['content-type'], 'image/jpeg');
+    const signals = await request(port, 'GET', `/api/episodes/${assetIds[0]}/signals?maxPoints=100`, null, cookie);
+    assert.equal(signals.status, 200, JSON.stringify(signals.body));
+    assert.equal(signals.body.profile, 'hdf5-teleop-signals-v1');
+    assert.equal(signals.body.frameCount, 3);
+    assert.equal(signals.body.groups[0].id, 'joints');
+    assert.equal(signals.body.channels.length >= 16, true);
+    assert.equal(signals.body.coordinate.verified, false);
     const qc = await request(port, 'POST', '/api/qc/run', { scope: '全部数据', template: '标准质检', targetIds: assetIds }, cookie);
     assert.equal(qc.status, 201, JSON.stringify(qc.body));
     assert.equal(qc.body.assets[0].status, '已通过');

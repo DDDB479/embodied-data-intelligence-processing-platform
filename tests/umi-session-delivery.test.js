@@ -78,6 +78,12 @@ write_umi_session(Path(sys.argv[2]) / 'session_00001')
     const sourceVideo = await request(port, 'GET', `/api/episodes/${assetIds[0]}/source-video`, null, cookie);
     assert.equal(sourceVideo.status, 200);
     assert.ok(sourceVideo.body.length > 0);
+    const signals = await request(port, 'GET', `/api/episodes/${assetIds[0]}/signals?maxPoints=100`, null, cookie);
+    assert.equal(signals.status, 200, JSON.stringify(signals.body));
+    assert.equal(signals.body.profile, 'umi-tracking-signals-v1');
+    assert.equal(signals.body.coordinate.frame, 'vive_tracker');
+    assert.equal(signals.body.coordinate.verified, false);
+    assert.equal(signals.body.trajectory.positions.length, 12);
     const qc = await request(port, 'POST', '/api/qc/run', { scope: '全部数据', template: '标准质检', targetIds: assetIds }, cookie);
     assert.equal(qc.status, 201, JSON.stringify(qc.body));
     assert.equal(qc.body.assets[0].status, '已通过', JSON.stringify(qc.body.batch.results));
