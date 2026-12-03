@@ -22,8 +22,11 @@
     .module-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:17px}.module-stat{background:#fff;border:1px solid var(--line);border-radius:8px;padding:15px 16px;box-shadow:var(--shadow)}.module-stat span{font-size:10px;color:var(--muted)}.module-stat b{display:block;font-size:22px;margin:10px 0 5px}.module-stat small{font-size:9px;color:var(--muted)}.module-actions{display:flex;align-items:center;gap:8px;padding:0 18px 14px;flex-wrap:wrap}.module-table tr{cursor:pointer}.module-table tr:hover td{background:#f8faff}.tag{display:inline-flex;padding:4px 7px;border-radius:5px;font-size:9px;color:#44536d;background:#eef2f7}.switch{width:34px;height:19px;border:0;border-radius:20px;background:#cfd6e2;position:relative;vertical-align:middle}.switch:after{content:"";position:absolute;width:15px;height:15px;border-radius:50%;background:#fff;left:2px;top:2px;box-shadow:0 1px 3px #26395433;transition:.2s}.switch.on{background:var(--primary)}.switch.on:after{left:17px}.empty-state{text-align:center;padding:50px;color:var(--muted)}.empty-state svg{width:32px;height:32px;margin:0 auto 10px;color:#9eacc0}
     @media(max-width:1120px){.sidebar{width:205px;flex-basis:205px}.content{padding:22px}.topbar{padding:0 22px}.layout-top,.layout-bottom{grid-template-columns:1fr}.module-grid{grid-template-columns:1fr}.process-entry-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.process-entry:nth-child(4n){border-right:1px solid var(--line)}.process-entry:nth-child(2n){border-right:0}}
     @media(max-width:760px){.sidebar{width:64px;flex-basis:64px;padding:15px 8px}.brand{padding:0 6px 22px}.brand div:not(.brand-mark),.nav-title,.nav button span,.side-foot{display:none}.nav button{justify-content:center;padding:12px}.content{padding:18px 13px 30px}.topbar{padding:0 14px}.crumb span{display:none}.user div:not(.avatar){display:none}.page-head{display:block}.actions{margin-top:14px;flex-wrap:wrap}.kpis{grid-template-columns:repeat(2,1fr);gap:10px}.kpi{padding:13px}.kpi-value{font-size:22px}.table-toolbar{flex-wrap:wrap}.search{max-width:none;flex-basis:100%}.process-entry-grid{grid-template-columns:1fr}.process-entry{border-right:0}.process-entry:nth-child(2n){border-right:0}}
+    .page-head h1,.kpi-value,.brand b{letter-spacing:0}.btn,.select,.input,.field input,.field select,.field textarea{font-size:12px}.panel-sub,.process-entry-copy small{font-size:11px}th{font-size:11px}td{font-size:11px}.status,.tag{font-size:10px}.nav button{font-size:12px}.kpi,.panel,.modal-card{border-radius:8px}.layout-top>*,.layout-bottom>*,.panel,.kpi,.module-grid>*{min-width:0}.table-scroll{max-width:100%}.btn:focus-visible,.select:focus-visible,.input:focus-visible,.nav button:focus-visible,.icon-btn:focus-visible,.close:focus-visible,.filter-select:focus-visible,.search:focus-within,.field input:focus,.field select:focus,.field textarea:focus{outline:2px solid #5a9af4;outline-offset:2px}.btn:disabled{opacity:.55;cursor:not-allowed}.row-actions{flex-wrap:wrap}.topbar{position:sticky;top:0;z-index:12}.sidebar{position:sticky;top:0;height:100vh;overflow:auto}.toast{max-width:min(420px,calc(100vw - 24px))}
+    @media(max-width:760px){.topbar{height:60px}.page-head h1{font-size:21px}.page-head p{line-height:1.65}.kpi{min-height:104px}.panel-head{align-items:flex-start;gap:10px}.panel-head>.row-actions,.panel-head>button:last-child{flex:none}.actions .btn{min-height:34px}.table-scroll{-webkit-overflow-scrolling:touch}.drawer-panel{width:100%}.modal-card{margin-top:3vh;max-height:94vh;overflow:auto}.modal-foot{position:sticky;bottom:0;background:#fff;z-index:2}}
+    @media(max-width:520px){.content{padding:14px 10px 26px}.topbar{padding:0 10px}.top-actions{gap:1px}.icon-btn{width:31px}.user{padding-left:7px}.kpis{grid-template-columns:1fr}.page-head{margin-bottom:15px}.actions{gap:6px}.actions .btn{flex:1 1 auto;justify-content:center}.table-toolbar .filter-select{flex:1 1 calc(50% - 6px);min-width:0}.toast{left:12px;right:12px;bottom:12px;text-align:center}.modal-card{width:calc(100% - 16px);margin-top:10px;max-height:calc(100vh - 20px)}.drawer-body{padding:15px}.detail-grid{grid-template-columns:1fr}}
   </style>
-  <link rel="stylesheet" href="assets/extensions.css?v=20261117-v39" />
+  <link rel="stylesheet" href="assets/extensions.css?v=20261203-v40" />
 </head>
 <body>
   <div class="app">
@@ -75,6 +78,7 @@
     const toast = document.getElementById('toast');
     let toastTimer;
     function showToast(msg){toast.textContent=msg;toast.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>toast.classList.remove('show'),2200)}
+    document.addEventListener('keydown',event=>{if(event.key!=='Escape')return;const overlays=[...document.querySelectorAll('.search-dialog.show,.modal.show,.drawer.show')];const overlay=overlays.at(-1);if(overlay){event.preventDefault();overlay.classList.remove('show')}});
     function openDrawer(title='数据资产详情'){document.getElementById('drawerTitle').textContent=title;document.getElementById('drawer').classList.add('show')}
     function closeDrawer(){document.getElementById('drawer').classList.remove('show')}
     document.getElementById('drawerClose').onclick=closeDrawer;document.getElementById('drawer').addEventListener('click',e=>{if(e.target.id==='drawer')closeDrawer()});document.getElementById('drawerExport').onclick=()=>showToast('明细导出任务已创建');document.getElementById('drawerOpen').onclick=()=>showToast('正在打开数据集工作区');
@@ -164,6 +168,6 @@
     };
   </script>
       <script src="assets/import-detection.js?v=20261113-v1"></script>
-      <script src="assets/extensions.js?v=20261124-v75"></script>
+      <script src="assets/extensions.js?v=20261203-v76"></script>
 </body>
 </html>
