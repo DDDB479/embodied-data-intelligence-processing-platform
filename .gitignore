@@ -1,0 +1,25 @@
+# Local runtime and production data
+work/
+work-*/
+runtime/
+.codex/
+.cache/
+.playwright-cli/
+node_modules/
+__pycache__/
+*.pyc
+
+# Logs and transient files
+*.log
+$null
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Private transactional database and local backups
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
