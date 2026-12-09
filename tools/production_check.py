@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import math
+import sqlite3
 import statistics
 import sys
 from pathlib import Path
@@ -15,6 +16,55 @@ HDF5_REQUIRED = ['timestamps', 'master/joint_position', 'master/eef', 'puppet/jo
 HDF5_OPTIONAL = ['puppet/6f']
 HDF5_RGB = ['camera_0', 'camera_1', 'camera_2', 'camera_3']
 HDF5_DEPTH = ['camera_1', 'camera_2']
+
+
+class EvidenceCache:
+    """SQLite-backed content-addressed cache for immutable frame evidence."""
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(self.path), timeout=30)
+        self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.execute('PRAGMA synchronous=NORMAL')
+        self.db.execute('CREATE TABLE IF NOT EXISTS evidence (cache_key TEXT PRIMARY KEY, report TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)')
+        self.db.commit()
+
+    def get(self, key):
+        row = self.db.execute('SELECT report FROM evidence WHERE cache_key=?', (key,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def put(self, key, report):
+        payload = json.dumps(report, ensure_ascii=True, allow_nan=True, separators=(',', ':'))
+        self.db.execute('INSERT INTO evidence(cache_key,report) VALUES(?,?) ON CONFLICT(cache_key) DO UPDATE SET report=excluded.report, created_at=CURRENT_TIMESTAMP', (key, payload))
+        self.db.commit()
+
+    def close(self):
+        self.db.close()
+
+
+def sample_indexes(total, maximum):
+    total, maximum = int(total), max(0, int(maximum))
+    if total <= 0 or maximum <= 0:
+        return []
+    if total <= maximum:
+        return list(range(total))
+    if maximum == 1:
+        return [0]
+    return sorted({round(index * (total - 1) / (maximum - 1)) for index in range(maximum)})
+
+
+def cache_signature(options, inspect_images):
+    keys = ('minWidth', 'minHeight', 'blackMeanMax', 'blackRatioMax', 'freezeDifferenceMax', 'freezeRatioMax', 'maxImagesPerDataset', 'depthZeroRatioMax')
+    value = {'inspectImages': bool(inspect_images), **{key: options.get(key) for key in keys}}
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def member_metadata_matches(member):
+    try:
+        stat = Path(member['path']).stat()
+        return int(stat.st_size) == int(member['size']) and math.trunc(stat.st_mtime_ns / 1_000_000) == int(member['mtimeMs'])
+    except (KeyError, TypeError, ValueError, OSError):
+        return False
 
 
 def check_video(path, options):
@@ -96,8 +146,13 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
     if missing:
         cameras = ', '.join(missing)
         issues.append(hdf5_issue('missing_images', f'{kind} 缺少相机：{cameras}', field=group_name, actual=sorted(available), expected=names))
+    visual_mode = options.get('visualMode', 'full')
     maximum = max(1, int(options.get('maxImagesPerDataset', 200)))
+    if visual_mode == 'fast': maximum = min(maximum, 20)
+    elif visual_mode == 'standard': maximum = min(maximum, 100)
+    inspect_images = options.get('inspectImages', True) is not False and visual_mode != 'sync'
     decoded = failures = 0
+    skipped = 0
     dimensions = {}
     zero_ratios = []
     min_width = int(options.get('minWidth', 640))
@@ -113,7 +168,12 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
             continue
         flat_buffer = dataset.ndim == 1 and dataset.dtype == np.uint8
         frames = 1 if flat_buffer or dataset.ndim == 0 else dataset.shape[0]
-        for index in range(min(frames, maximum)):
+        if not inspect_images:
+            skipped += frames
+            continue
+        indexes = sample_indexes(frames, min(frames, maximum))
+        skipped += frames - len(indexes)
+        for index in indexes:
             try:
                 value = dataset[()] if flat_buffer or dataset.ndim == 0 else dataset[index]
                 stats = decode_hdf5_image(value)
@@ -136,6 +196,7 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
                 issues.append(hdf5_issue('image_decode', f'{kind}/{name} 第 {index} 帧无法解码：{error}', field=f'{group_name}/{name}'))
     metrics[f'{kind}DecodedImages'] = decoded
     metrics[f'{kind}DecodeFailures'] = failures
+    metrics[f'{kind}SkippedImages'] = skipped
     metrics[f'{kind}Dimensions'] = dimensions
     if zero_ratios:
         metrics['depthZeroRatioMax'] = max(zero_ratios)
@@ -235,7 +296,7 @@ def check_hdf5(path, options, expected_sha256=None):
         }
 
 
-def check_hdf5_sequence(members, options, asset_id=None):
+def check_hdf5_sequence(members, options, asset_id=None, cache=None):
     reports = []
     timestamps = []
     issues = []
@@ -246,15 +307,34 @@ def check_hdf5_sequence(members, options, asset_id=None):
         'constantDatasets': [], 'optionalConstantDatasets': [],
         'rgbDecodedImages': 0, 'rgbDecodeFailures': 0,
         'depthDecodedImages': 0, 'depthDecodeFailures': 0,
+        'rgbSkippedImages': 0, 'depthSkippedImages': 0,
+        'cacheHits': 0, 'cacheMisses': 0,
     }
     failed_files = []
+    visual_mode = options.get('visualMode', 'full')
+    if visual_mode == 'fast': image_limit = min(len(members), 20)
+    elif visual_mode == 'standard': image_limit = min(len(members), max(20, min(100, math.ceil(len(members) * 0.1))))
+    elif visual_mode == 'sync': image_limit = 0
+    else: image_limit = len(members)
+    image_indexes = set(sample_indexes(len(members), image_limit))
     for member_index, member in enumerate(members):
-        report = check_hdf5(Path(member['path']), options, member.get('sha256'))
+        inspect_images = member_index in image_indexes
+        member_options = {**options, 'visualMode': visual_mode, 'inspectImages': inspect_images}
+        expected_sha256 = str(member.get('sha256') or '').strip()
+        cache_key = f'{expected_sha256}:{cache_signature(member_options, inspect_images)}' if cache and expected_sha256 else None
+        report = cache.get(cache_key) if cache_key and member_metadata_matches(member) else None
+        if report is not None:
+            metrics['cacheHits'] += 1
+        else:
+            metrics['cacheMisses'] += 1
+            report = check_hdf5(Path(member['path']), member_options, expected_sha256 or None)
+            if cache_key and report.get('sourceSha256') == expected_sha256:
+                cache.put(cache_key, report)
         reports.append(report)
         timestamps.extend(report.get('timestamps') or [])
         metrics['sampleCount'] += int(report.get('metrics', {}).get('sampleCount', 0))
         metrics['nonFiniteValues'] += int(report.get('metrics', {}).get('nonFiniteValues', 0))
-        for key in ('rgbDecodedImages', 'rgbDecodeFailures', 'depthDecodedImages', 'depthDecodeFailures'):
+        for key in ('rgbDecodedImages', 'rgbDecodeFailures', 'depthDecodedImages', 'depthDecodeFailures', 'rgbSkippedImages', 'depthSkippedImages'):
             metrics[key] += int(report.get('metrics', {}).get(key, 0))
         metrics['constantDatasets'] = sorted(set(metrics['constantDatasets'] + report.get('metrics', {}).get('constantDatasets', [])))
         metrics['optionalConstantDatasets'] = sorted(set(metrics['optionalConstantDatasets'] + report.get('metrics', {}).get('optionalConstantDatasets', [])))
@@ -315,6 +395,7 @@ def check_hdf5_sequence(members, options, asset_id=None):
         'status': status, 'profile': 'matching_cable_frames_v1',
         'issues': unique_issues, 'limitations': sorted(set(limitations)), 'metrics': metrics,
         'datasets': datasets, 'timestamps': timestamps, 'sequence': sequence,
+        'imageSampling': {'mode': visual_mode, 'selectedFiles': len(image_indexes), 'totalFiles': len(members)},
         'failedFiles': failed_files[:100], 'failedFileCount': len(failed_files),
     }
 
@@ -488,7 +569,7 @@ def enrich_hdf5_sequences(assets, reports, options):
             reports[item['assetId']]['hdf5']['sequence'] = summary
 
 
-def inspect(manifest):
+def inspect(manifest, cache=None):
     assets, options = manifest['assets'], manifest.get('settings', {})
     info = {}
     for asset in assets:
@@ -512,7 +593,7 @@ def inspect(manifest):
                     'issues': [item['message'] for item in result['umi'].get('issues', [])],
                 }
             elif asset.get('role') == 'trajectory' and asset.get('members'):
-                result['hdf5'] = check_hdf5_sequence(asset['members'], options.get('hdf5', options), asset.get('id'))
+                result['hdf5'] = check_hdf5_sequence(asset['members'], options.get('hdf5', options), asset.get('id'), cache)
                 structure_status = 'not_supported' if result['hdf5']['status'] == 'not_supported' else 'verified'
                 result['structure'] = {'status': structure_status, 'profile': result['hdf5'].get('profile'), 'recordCount': result['hdf5']['metrics'].get('sampleCount', 0), 'issues': [item['message'] for item in result['hdf5'].get('issues', [])]}
             elif asset.get('role') == 'trajectory' and extension in ('.h5', '.hdf5'):
@@ -570,9 +651,14 @@ def inspect(manifest):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--manifest', required=True)
+    parser.add_argument('--cache', required=False)
     args = parser.parse_args()
+    cache = None
     try:
-        print(json.dumps(inspect(json.loads(Path(args.manifest).read_text(encoding='utf-8'))), ensure_ascii=True, allow_nan=False))
+        cache = EvidenceCache(args.cache) if args.cache else None
+        print(json.dumps(inspect(json.loads(Path(args.manifest).read_text(encoding='utf-8')), cache), ensure_ascii=True, allow_nan=False))
     except Exception as error:
         print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=True))
         raise SystemExit(1)
+    finally:
+        if cache: cache.close()

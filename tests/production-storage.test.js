@@ -96,6 +96,24 @@ test('queued work is durable, deduplicated and restart-interrupted work requires
   assert.equal(reopened.list().find(job => job.id === retry.id).status, 'succeeded');
 });
 
+test('background progress updates are coalesced instead of rewriting the jobs document per frame', async t => {
+  const directory = temporary(t), store = openStore(directory, defaults); t.after(() => store.close());
+  const revision = () => store.db.prepare("SELECT revision FROM documents WHERE name='jobs'").get().revision;
+  const before = revision();
+  const queue = new TaskQueue(store, async (job, progress) => {
+    for (let index = 1; index <= 500; index++) progress({ completed: index, total: 500, message: `frame ${index}` });
+    await new Promise(resolve => setTimeout(resolve, 35));
+    return { completed: true };
+  }, { progressFlushMs: 10 });
+  queue.stop();
+  queue.enqueue('quality', { targetIds: ['A'] }, { id: 'U-PROGRESS', name: 'Tester', sessionVersion: 1 });
+  queue.stopped = false;
+  await queue.drain();
+  queue.stop();
+  assert.ok(revision() - before < 12, `expected coalesced writes, got ${revision() - before}`);
+  assert.equal(queue.list()[0].status, 'succeeded');
+});
+
 test('queued background tasks can pause, resume and be deleted', t => {
   const store = openStore(temporary(t), defaults); t.after(() => store.close());
   const queue = new TaskQueue(store, async () => ({ completed: true })); queue.stop();

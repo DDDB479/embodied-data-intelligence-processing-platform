@@ -1,7 +1,8 @@
 const crypto = require('node:crypto');
 class TaskQueue {
-  constructor(store, execute) {
+  constructor(store, execute, options = {}) {
     this.store = store; this.execute = execute; this.busy = false; this.stopped = false;
+    this.progressFlushMs = Math.max(0, Number(options.progressFlushMs ?? process.env.TASK_PROGRESS_FLUSH_MS ?? 750));
     const jobs = store.read('jobs');
     for (const job of jobs) if (job.status === 'running') Object.assign(job, { status: 'interrupted', finishedAt: new Date().toISOString(), error: '服务重启中断任务；请检查结果后重试。已完成文件不会回滚。' });
     store.write('jobs', jobs);
@@ -50,11 +51,30 @@ class TaskQueue {
     if (!job) return;
     this.busy = true;
     this.update(job.id, { status: 'running', startedAt: new Date().toISOString(), message: '正在执行' });
+    let pendingProgress = null, progressTimer = null, lastProgressWrite = Date.now(), progressError = null;
+    const flushProgress = () => {
+      if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
+      if (!pendingProgress) return;
+      const patch = pendingProgress; pendingProgress = null; lastProgressWrite = Date.now();
+      try { this.update(job.id, patch); }
+      catch (error) { progressError = error; }
+    };
+    const reportProgress = patch => {
+      pendingProgress = { ...(pendingProgress || {}), ...(patch || {}) };
+      const wait = Math.max(0, this.progressFlushMs - (Date.now() - lastProgressWrite));
+      if (wait === 0) flushProgress();
+      else if (!progressTimer) progressTimer = setTimeout(flushProgress, wait);
+    };
     try {
-      const result = await this.execute(job, progress => this.update(job.id, progress));
+      const result = await this.execute(job, reportProgress);
+      flushProgress();
+      if (progressError) throw progressError;
       this.update(job.id, { status: 'succeeded', finishedAt: new Date().toISOString(), result, message: '执行完成；数据是否合格请查看检测结果' });
-    } catch (error) { this.update(job.id, { status: 'failed', finishedAt: new Date().toISOString(), error: error.message, message: '执行失败，保留证据供重试' }); }
-    finally { this.busy = false; this.schedule(); }
+    } catch (error) {
+      flushProgress();
+      this.update(job.id, { status: 'failed', finishedAt: new Date().toISOString(), error: error.message, message: '执行失败，保留证据供重试' });
+    }
+    finally { if (progressTimer) clearTimeout(progressTimer); this.busy = false; this.schedule(); }
   }
   stop() { this.stopped = true; }
 }

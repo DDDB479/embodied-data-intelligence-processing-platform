@@ -1,6 +1,7 @@
 import json
 import hashlib
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -14,7 +15,7 @@ import h5py
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parents[1] / 'tools'))
-from production_check import inspect
+from production_check import EvidenceCache, inspect
 from production_check import check_hdf5, check_umi_session
 from lerobot_schema_check import check_file
 from verify_delivery import verify
@@ -159,6 +160,57 @@ class ProductionChecks(unittest.TestCase):
             self.assertEqual(result['hdf5']['sequence']['gapCount'], 1)
             self.assertEqual(result['structure']['recordCount'], 3)
             json.dumps(report, allow_nan=False)
+
+    def test_fast_hdf5_sequence_qc_samples_images_but_checks_every_frame(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rgb = encoded_image(root, 'frame.jpg', 'mjpeg', 'yuvj420p', 'rgb24')
+            depth = encoded_image(root, 'depth.png', 'png', 'gray', 'gray')
+            session = root / '68'
+            session.mkdir()
+            members = []
+            for index in range(60):
+                path = write_hdf5_episode(session, f'{index:03d}.hdf5', index * 50, rgb, depth)
+                stat = path.stat()
+                members.append({'relativePath': path.name, 'path': str(path), 'size': stat.st_size, 'mtimeMs': stat.st_mtime_ns // 1_000_000, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+            report = inspect({'assets': [{'id': 'sequence', 'bundleId': 'B', 'relativePath': '68', 'path': str(session), 'role': 'trajectory', 'members': members}], 'settings': {'hdf5': {'visualMode': 'fast', 'minWidth': 640, 'minHeight': 480}}})
+            result = report['files'][0]['hdf5']
+            self.assertEqual(result['metrics']['sampleCount'], 60)
+            self.assertEqual(result['imageSampling']['selectedFiles'], 20)
+            self.assertEqual(result['metrics']['rgbDecodedImages'], 80)
+            self.assertEqual(result['metrics']['depthDecodedImages'], 40)
+            self.assertEqual(result['metrics']['rgbSkippedImages'], 160)
+            json.dumps(report, allow_nan=False)
+
+    def test_hdf5_frame_evidence_cache_reuses_unchanged_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rgb = encoded_image(root, 'frame.jpg', 'mjpeg', 'yuvj420p', 'rgb24')
+            depth = encoded_image(root, 'depth.png', 'png', 'gray', 'gray')
+            session = root / '68'
+            session.mkdir()
+            members = []
+            for index in range(3):
+                path = write_hdf5_episode(session, f'{index}.hdf5', index * 50, rgb, depth)
+                stat = path.stat()
+                members.append({'relativePath': path.name, 'path': str(path), 'size': stat.st_size, 'mtimeMs': stat.st_mtime_ns // 1_000_000, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+            manifest = {'assets': [{'id': 'sequence', 'bundleId': 'B', 'relativePath': '68', 'path': str(session), 'role': 'trajectory', 'members': members}], 'settings': {'hdf5': {'visualMode': 'standard', 'minWidth': 640, 'minHeight': 480}}}
+            cache = EvidenceCache(root / 'evidence.sqlite')
+            try:
+                first = inspect(manifest, cache)['files'][0]['hdf5']
+                second = inspect(manifest, cache)['files'][0]['hdf5']
+                changed = session / '0.hdf5'
+                changed_stat = changed.stat()
+                os.utime(changed, ns=(changed_stat.st_atime_ns, changed_stat.st_mtime_ns + 1_000_000))
+                third = inspect(manifest, cache)['files'][0]['hdf5']
+            finally:
+                cache.close()
+            self.assertEqual(first['metrics']['cacheMisses'], 3)
+            self.assertEqual(first['metrics']['cacheHits'], 0)
+            self.assertEqual(second['metrics']['cacheHits'], 3)
+            self.assertEqual(second['metrics']['cacheMisses'], 0)
+            self.assertEqual(second['metrics']['rgbDecodedImages'], first['metrics']['rgbDecodedImages'])
+            self.assertEqual(third['metrics']['cacheMisses'], 1)
 
     def test_hdf5_source_hash_mismatch_is_blocking(self):
         with tempfile.TemporaryDirectory() as directory:

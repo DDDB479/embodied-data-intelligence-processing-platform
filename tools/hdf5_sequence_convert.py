@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
@@ -217,12 +218,11 @@ def build_dataset(manifest: dict, output: Path):
             file_path = Path(file_record['path'])
             if not file_path.is_file():
                 raise FileNotFoundError(f'HDF5 帧文件不存在：{file_path}')
-            source_bytes = file_path.read_bytes()
-            source_sha256 = hashlib.sha256(source_bytes).hexdigest()
             expected_sha256 = str(file_record.get('sha256') or '').strip()
+            source_sha256 = digest(file_path) if expected_sha256 else None
             if expected_sha256 and source_sha256 != expected_sha256:
                 raise ValueError(f'{file_path.name} 源 SHA-256 已变化，禁止使用旧交付清单')
-            with h5py.File(io.BytesIO(source_bytes), 'r') as handle:
+            with h5py.File(file_path, 'r') as handle:
                 source_ms = float(handle['timestamps'][0])
                 if not np.isfinite(source_ms) or source_ms < 0:
                     raise ValueError(f'{file_path.name} 时间戳无效')
@@ -269,10 +269,11 @@ def build_dataset(manifest: dict, output: Path):
 
 
 def write_inventory(root: Path):
-    files = []
-    for file in sorted(root.rglob('*')):
-        if file.is_file() and file.name != 'delivery-inventory.json':
-            files.append({'path': file.relative_to(root).as_posix(), 'sha256': digest(file), 'bytes': file.stat().st_size})
+    inventory_files = [file for file in sorted(root.rglob('*')) if file.is_file() and file.name != 'delivery-inventory.json']
+    def record(file):
+        return {'path': file.relative_to(root).as_posix(), 'sha256': digest(file), 'bytes': file.stat().st_size}
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(inventory_files)))) as executor:
+        files = list(executor.map(record, inventory_files))
     (root / 'delivery-inventory.json').write_text(json.dumps({'version': 1, 'files': files}, indent=2), encoding='utf-8')
 
 

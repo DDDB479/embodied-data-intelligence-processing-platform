@@ -1,5 +1,6 @@
 """Independent package reader: verify inventory, media decoding and trajectory layout."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -16,13 +17,17 @@ def sha256(path):
 
 def dataset_fingerprint(root):
     result = hashlib.sha256()
+    records = []
     for folder in ('meta', 'data', 'videos'):
         for file in sorted((root / folder).rglob('*')):
             if not file.is_file():
                 continue
-            relative = file.relative_to(root).as_posix()
-            result.update(relative.encode('utf-8') + b'\0')
-            result.update(sha256(file).encode('ascii') + b'\0')
+            records.append((file.relative_to(root).as_posix(), file))
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(records)))) as executor:
+        hashes = list(executor.map(lambda record: (record[0], sha256(record[1])), records))
+    for relative, file_hash in hashes:
+        result.update(relative.encode('utf-8') + b'\0')
+        result.update(file_hash.encode('ascii') + b'\0')
     return result.hexdigest()
 
 

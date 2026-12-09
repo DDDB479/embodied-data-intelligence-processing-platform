@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { scanHdf5SequenceRoot, buildSequenceManifest, readSequenceManifest } = require('../tools/hdf5-sequence.cjs');
+const { scanHdf5SequenceRoot, scanHdf5SequenceRootAsync, buildSequenceManifest, readSequenceManifest } = require('../tools/hdf5-sequence.cjs');
 
 test('HDF5 frame directories are aggregated into logical episodes', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hdf5-sequence-'));
@@ -27,6 +27,24 @@ test('HDF5 frame directories are aggregated into logical episodes', () => {
     assert.equal(loaded.changed, false);
     assert.match(loaded.members[0].sha256, /^[a-f0-9]{64}$/);
     assert.match(loaded.members[0].absolutePath, /68[\\/]0\.hdf5$/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HDF5 directory hashing uses bounded parallelism and preserves episode order', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hdf5-sequence-async-'));
+  try {
+    for (const [episode, count] of [['68', 4], ['69', 3]]) {
+      fs.mkdirSync(path.join(root, episode), { recursive: true });
+      for (let index = 0; index < count; index++) fs.writeFileSync(path.join(root, episode, `${index}.hdf5`), Buffer.from(`async-${episode}-${index}`));
+    }
+    const progress = [];
+    const scan = await scanHdf5SequenceRootAsync(root, { hashConcurrency: 2, onProgress: item => progress.push(item) });
+    assert.deepEqual(scan.episodes.map(item => item.name), ['68', '69']);
+    assert.equal(scan.fileCount, 7);
+    assert.equal(progress.length, 7);
+    assert.ok(scan.episodes.flatMap(item => item.files).every(file => /^[a-f0-9]{64}$/.test(file.sha256)));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

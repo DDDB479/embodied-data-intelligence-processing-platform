@@ -31,7 +31,7 @@ try {
         bundleId: asset.bundleId,
         relativePath: asset.relativePath || asset.name,
         path: sequence.directory,
-        members: sequence.members.map(member => ({ path: member.absolutePath, relativePath: member.relativePath, sha256: member.sha256 || null })),
+        members: sequence.members.map(member => ({ path: member.absolutePath, relativePath: member.relativePath, size: member.size, mtimeMs: member.mtimeMs, sha256: member.sha256 || null })),
         sourceFingerprint: sequence.currentFingerprint,
         expectedFingerprint: asset.serverFile?.sha256,
         sequenceProfile: sequence.profile,

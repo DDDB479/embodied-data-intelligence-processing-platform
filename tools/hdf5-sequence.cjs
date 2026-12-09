@@ -25,6 +25,21 @@ function sha256File(filePath) {
   return hash.digest('hex');
 }
 
+async function sha256FileAsync(filePath) {
+  const hash = crypto.createHash('sha256');
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  const descriptor = await fs.promises.open(filePath, 'r');
+  try {
+    let bytesRead;
+    while ((bytesRead = (await descriptor.read(buffer, 0, buffer.length, null)).bytesRead) > 0) {
+      hash.update(buffer.subarray(0, bytesRead));
+    }
+  } finally {
+    await descriptor.close();
+  }
+  return hash.digest('hex');
+}
+
 function metadataFingerprint(files) {
   return sha256(JSON.stringify(files.map(file => [file.relativePath, file.size, file.mtimeMs])));
 }
@@ -57,7 +72,7 @@ function scanHdf5SequenceRoot(input, options = {}) {
       if (!entry.isFile() || !HDF5_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
       const info = fs.statSync(absolutePath);
       if (!info.isFile() || info.size <= 0) continue;
-      files.push({ absolutePath, relativePath: path.relative(rootPath, absolutePath).replaceAll('\\', '/'), size: info.size, mtimeMs: Math.trunc(info.mtimeMs), sha256: sha256File(absolutePath) });
+      files.push({ absolutePath, relativePath: path.relative(rootPath, absolutePath).replaceAll('\\', '/'), size: info.size, mtimeMs: Math.trunc(info.mtimeMs), ...(options.hashContent === false ? {} : { sha256: sha256File(absolutePath) }) });
       if (files.length > maxFiles) throw new Error(`目录内 HDF5 文件超过 ${maxFiles} 个，请缩小导入目录`);
     }
   }
@@ -99,6 +114,29 @@ function scanHdf5SequenceRoot(input, options = {}) {
     episodeCount: episodes.length,
     episodes,
   };
+}
+
+async function scanHdf5SequenceRootAsync(input, options = {}) {
+  const scan = scanHdf5SequenceRoot(input, { ...options, hashContent: false });
+  const files = scan.episodes.flatMap(episode => episode.files);
+  const concurrency = Math.max(1, Math.min(8, Number(options.hashConcurrency || 2)));
+  let cursor = 0, completed = 0;
+  const worker = async () => {
+    while (cursor < files.length) {
+      const file = files[cursor++];
+      file.sha256 = await sha256FileAsync(file.absolutePath);
+      completed++;
+      options.onProgress?.({ completed, total: files.length, relativePath: file.relativePath });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, files.length) }, worker));
+  for (const episode of scan.episodes) {
+    episode.files.sort((left, right) => naturalCompare(path.posix.basename(left.relativePath), path.posix.basename(right.relativePath)));
+    const prefixed = episode.files.map(member => ({ relativePath: path.posix.relative(episode.relativePath, member.relativePath), size: member.size, mtimeMs: member.mtimeMs, sha256: member.sha256 }));
+    episode.fingerprints = sequenceFingerprint(prefixed);
+    episode.metadataFingerprint = metadataFingerprint(prefixed);
+  }
+  return scan;
 }
 
 function buildSequenceManifest(scan, episode, metadata = {}) {
@@ -160,4 +198,4 @@ function readSequenceManifest(manifestPath) {
   return { ...manifest, sourceRoot, directory: episodeDirectory, file, members, currentFingerprint: changed ? actualMetadataFingerprint : manifest.fingerprint, actualMetadataFingerprint, missingFiles, extraFiles, changed };
 }
 
-module.exports = { HDF5_EXTENSIONS, naturalCompare, sha256File, metadataFingerprint, sequenceFingerprint, scanHdf5SequenceRoot, buildSequenceManifest, readSequenceManifest };
+module.exports = { HDF5_EXTENSIONS, naturalCompare, sha256File, sha256FileAsync, metadataFingerprint, sequenceFingerprint, scanHdf5SequenceRoot, scanHdf5SequenceRootAsync, buildSequenceManifest, readSequenceManifest };

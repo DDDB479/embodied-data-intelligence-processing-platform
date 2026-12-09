@@ -50,7 +50,7 @@ def resize_rgb(array, max_width: int):
     target_height = max(2, int(round(height * scale / 2)) * 2)
     if (target_width, target_height) == (width, height):
         return array
-    return Image.fromarray(array).resize((target_width, target_height), Image.Resampling.LANCZOS)
+    return Image.fromarray(array).resize((target_width, target_height), Image.Resampling.BICUBIC)
 
 
 def infer_fps(frames):
@@ -104,8 +104,8 @@ def build_preview(manifest_path: Path, output: Path, metadata_path: Path, max_wi
             container = av.open(str(staging / f'{key}.mp4'), mode='w', format='mp4')
             stream = container.add_stream('libx264', rate=Fraction(str(round(fps, 6))))
             stream.width, stream.height, stream.pix_fmt = dimensions[index][0], dimensions[index][1], 'yuv420p'
-            stream.options = {'crf': str(max(18, min(35, int(crf)))), 'preset': 'veryfast', 'tune': 'zerolatency'}
-            stream.codec_context.thread_count = 1
+            stream.options = {'crf': str(max(18, min(35, int(crf)))), 'preset': 'superfast', 'tune': 'zerolatency'}
+            stream.codec_context.thread_count = 2
             containers.append(container)
             streams.append(stream)
         for frame_index, record in enumerate(frames):

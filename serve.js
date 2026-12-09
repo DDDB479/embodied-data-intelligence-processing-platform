@@ -50,7 +50,7 @@ function runCommandWithProgress(command, args, options = {}) {
 
 const root = __dirname;
 let activeDirectoryScans = 0;
-function scanServerDirectory(kind, rootPath) {
+function scanServerDirectory(kind, rootPath, progress = () => {}) {
   if (activeDirectoryScans > 0) {
     const error = new Error('已有服务端目录扫描正在执行，请等待完成后再试');
     error.status = 409;
@@ -72,7 +72,11 @@ function scanServerDirectory(kind, rootPath) {
       worker.terminate().catch(() => {});
       finish(new Error('服务端目录扫描超过 30 分钟，已终止扫描'));
     }, 30 * 60 * 1000);
-    worker.once('message', message => {
+    worker.on('message', message => {
+      if (message?.progress) {
+        progress({ completed: Number(message.progress.completed || 0), total: Number(message.progress.total || 0), message: `正在计算源文件 SHA-256 ${Number(message.progress.completed || 0)}/${Number(message.progress.total || 0)}` });
+        return;
+      }
       if (message?.ok) finish(null, message.scan);
       else {
         const error = new Error(message?.error?.message || '服务端目录扫描失败');
@@ -247,7 +251,7 @@ const ENGINE_OPERATORS = [
 ];
 const DEEP_FORMATS = ["HDF5", "H5", "HDF5_SEQUENCE", "MCAP", "PARQUET", "ZIP", "LEROBOT"];
 const VIDEO_FORMATS = ["MP4", "MOV", "WEBM", "AVI"];
-const SERVICE_VERSION = "3.7.0-teleop.2";
+const SERVICE_VERSION = "3.7.0-teleop.3";
 const OFFICIAL_LEROBOT_VERSION = "0.4.4";
 const TRAINING_DELIVERY_FORMAT = "LeRobot v3.0";
 const loginFailures = new Map();
@@ -849,7 +853,7 @@ function productionInspectionContext(state, selected) {
   return state.assets.filter(asset => asset.serverFile && bundleIds.has(asset.bundleId));
 }
 
-async function inspectProductionAssets(state, ids, progress = () => {}) {
+async function inspectProductionAssets(state, ids, progress = () => {}, template = '标准质检') {
   const selected = state.assets.filter(asset => ids.includes(asset.id) && asset.serverFile);
   if (!selected.length) return;
   const context = productionInspectionContext(state, selected);
@@ -860,7 +864,8 @@ async function inspectProductionAssets(state, ids, progress = () => {}) {
     const inspectionContext = context.map(asset => ({ id: asset.id, name: asset.name, format: asset.format, bundleRole: asset.bundleRole, bundleId: asset.bundleId, relativePath: asset.relativePath, frameCount: asset.frameCount, serverFile: { storedName: asset.serverFile?.storedName, mode: asset.serverFile?.mode, fileCount: asset.serverFile?.fileCount, sha256: asset.serverFile?.sha256, metadataFingerprint: asset.serverFile?.metadataFingerprint, provenanceVersion: asset.serverFile?.provenanceVersion } }));
     const estimatedFrames = selected.reduce((sum, asset) => sum + (isHdf5SequenceAsset(asset) || isUmiSessionAsset(asset) ? Number(asset.frameCount || asset.serverFile?.fileCount || 0) : 1), 0);
     progress({ completed: 0, total: estimatedFrames, message: `正在读取 ${context.length} 个 Episode 的源文件清单` });
-    const prepared = await prepareInspectionManifest(inspectionContext, uploadDir, manifest, { ...state.settings.video, hdf5: state.settings.hdf5 || {} }, item => {
+    const visualMode = template === '快速质检' ? 'fast' : template === '全量质检' ? 'full' : template === '仅同步检测' ? 'sync' : 'standard';
+    const prepared = await prepareInspectionManifest(inspectionContext, uploadDir, manifest, { ...state.settings.video, hdf5: { ...(state.settings.hdf5 || {}), visualMode }, template }, item => {
       progress({ completed: 0, total: estimatedFrames, message: `正在读取源文件清单 ${Number(item.completedAssets || 0)}/${Number(item.totalAssets || 0)} 个 Episode${item.assetName ? ` · ${item.assetName}` : ''}` });
     });
     const frameById = new Map(prepared.frames.map(item => [item.id, Number(item.count || 1)])), selectedFrames = selected.reduce((sum, asset) => sum + Number(frameById.get(asset.id) || 1), 0);
@@ -868,7 +873,7 @@ async function inspectProductionAssets(state, ids, progress = () => {}) {
     let cumulativeFrames = 0;
     for (const frame of prepared.frames) { priorFrames.set(frame.id, cumulativeFrames); cumulativeFrames += Number(frame.count || 1); }
     progress({ completed: 0, total: selectedFrames, message: `源文件清单已完成，开始逐帧解码和解析 ${selected.length} 个 Episode / ${selectedFrames} 帧` });
-    const { stdout } = await runCommandWithProgress(python, [path.join(root, 'tools', 'production_check.py'), '--manifest', manifest], {
+    const { stdout } = await runCommandWithProgress(python, [path.join(root, 'tools', 'production_check.py'), '--manifest', manifest, '--cache', path.join(workDir, 'qc-evidence-cache.sqlite')], {
       timeout: 1800000, maxBuffer: 32 * 1024 * 1024,
       onProgress: item => {
         if (!item?.assetId || !frameTotals.has(item.assetId)) return;
@@ -1935,7 +1940,7 @@ async function generateEpisodePreview(asset, progress = () => {}) {
     ? { assetId: asset.id, fingerprint: asset.serverFile.sha256, video: source.required.video, fps: Number(asset.mediaMetadata?.fps || asset.inspection?.production?.umi?.metrics?.video?.fps || 40), frameCount: Number(asset.frameCount || source.frameCount || 0) }
     : { assetId: asset.id, fingerprint: asset.serverFile.sha256, frames: source.members.map(member => ({ path: member.absolutePath, relativePath: member.relativePath })) }), 'utf8');
   try {
-    const { stdout } = await runCommandWithProgress(official.python, ['-X', 'utf8', path.join(root, 'tools', isUmi ? 'umi_preview.py' : 'hdf5_preview.py'), '--manifest', requestPath, '--output', paths.directory, '--metadata', paths.metadata, '--max-width', '640', '--crf', '28'], {
+    const { stdout } = await runCommandWithProgress(official.python, ['-X', 'utf8', path.join(root, 'tools', isUmi ? 'umi_preview.py' : 'hdf5_preview.py'), '--manifest', requestPath, '--output', paths.directory, '--metadata', paths.metadata, '--max-width', '480', '--crf', '30'], {
       timeout: 3600000, maxBuffer: 16 * 1024 * 1024,
       onProgress: item => progress({ completed: Number(item.completed || 0), total: Number(item.total || 0), message: `正在生成${isUmi ? ' UMI H.264 ' : '四路'}预览 ${item.completed || 0}/${item.total || 0}` }),
     });
@@ -3276,13 +3281,13 @@ async function handleApi(req, res, pathname, url) {
       let mode = requested === 'hdf5-sequence' && String(body.type || '').trim() === 'UMI' ? 'umi-session' : requested;
       let preparedScan = null;
       if (mode === 'auto') {
-        try { preparedScan = await scanServerDirectory('umi-session', rootPath); mode = 'umi-session'; }
+        try { preparedScan = await scanServerDirectory('umi-session', rootPath, req.progress); mode = 'umi-session'; }
         catch (error) {
           if (error.message === 'No UMI session directories found') mode = 'hdf5-sequence';
           else throw error;
         }
       }
-      if (!preparedScan) preparedScan = await scanServerDirectory(mode, rootPath);
+      if (!preparedScan) preparedScan = await scanServerDirectory(mode, rootPath, req.progress);
       const result = mode === 'umi-session'
         ? registerUmiSessionDirectory(state, { ...body, rootPath, type: 'UMI' }, currentUser, preparedScan)
         : registerHdf5SequenceDirectory(state, { ...body, rootPath }, currentUser, preparedScan);
@@ -3587,7 +3592,7 @@ async function handleApi(req, res, pathname, url) {
       audit(state, "更新成员状态", member.id, `${member.name} · ${member.status}`, currentUser.name); writeAccounts(auth, state); sendJson(res, 200, { ok: true, member, members: state.members }); return true;
     }
     if (pathname === "/api/notifications/read") { state.notificationsReadAt = new Date().toISOString(); writeState(state); sendJson(res, 200, { ok: true, notificationsReadAt: state.notificationsReadAt }); return true; }
-    if (pathname === "/api/qc/run") { const ids = selectQcTargets(state, body.scope, body.model, body.targetIds).filter(asset => typeAllowed(currentUser, asset.type)).map(asset => asset.id); await inspectProductionAssets(state, ids, req.progress); const batch = runQc(state, body, currentUser, operationStartedAt); writeState(state); sendJson(res, 201, { ok: true, batch, runs: state.runs, assets: state.assets.filter(item => !item.isDemo && typeAllowed(currentUser, item.type)), issues: state.issues.filter(item => isProductionLinkedRecord(state, item) && typeAllowed(currentUser, item.type)) }); return true; }
+    if (pathname === "/api/qc/run") { const ids = selectQcTargets(state, body.scope, body.model, body.targetIds).filter(asset => typeAllowed(currentUser, asset.type)).map(asset => asset.id); await inspectProductionAssets(state, ids, req.progress, body.template || '标准质检'); const batch = runQc(state, body, currentUser, operationStartedAt); writeState(state); sendJson(res, 201, { ok: true, batch, runs: state.runs, assets: state.assets.filter(item => !item.isDemo && typeAllowed(currentUser, item.type)), issues: state.issues.filter(item => isProductionLinkedRecord(state, item) && typeAllowed(currentUser, item.type)) }); return true; }
     if (pathname === "/api/provenance/umi-upgrade") {
       const requested = new Set((Array.isArray(body.assetIds) ? body.assetIds : []).map(String));
       const targets = state.assets.filter(asset => isUmiSessionAsset(asset) && asset.serverFile?.provenanceVersion !== 'content-sha256-v1' && (!requested.size || requested.has(asset.id)));
@@ -3641,7 +3646,7 @@ async function handleApi(req, res, pathname, url) {
         const embodied = embodiedByBundle.get(asset.bundleId);
         asset.inspection = { ...(asset.inspection || {}), ...(result ? { lerobotSchema: { ...result, checkedAt: new Date().toISOString(), parser: "pyarrow" } } : {}), ...(embodied ? { embodied } : {}) };
       });
-      await inspectProductionAssets(state, targets.map(asset => asset.id), req.progress);
+      await inspectProductionAssets(state, targets.map(asset => asset.id), req.progress, body.template || '标准质检');
       const batch = runQc(state, { scope: "LeRobot 深度校验", template: body.template || "标准质检", model: "全部模型", targetIds: targets.map(asset => asset.id) }, currentUser, operationStartedAt);
       audit(state, "执行 LeRobot 深度校验", batch.id, `${targets.length} 个 Parquet · ${embodiedReports.length} 个数据包经 Embodied Data 插件复核 · ${report.files.filter(item => item.status === "verified").length} 个字段通过 · ${report.files.filter(item => item.status !== "verified").length} 个结构异常`, currentUser.name);
       writeState(state);
@@ -3687,7 +3692,7 @@ async function handleApi(req, res, pathname, url) {
           }
         }
       }
-      await inspectProductionAssets(state, targetIds, req.progress);
+      await inspectProductionAssets(state, targetIds, req.progress, body.template || '标准质检');
       const batch = runQc(state, { scope: "问题自动复核", template: body.template || "标准质检", model: "全部模型", targetIds }, currentUser, operationStartedAt);
       const results = [];
       visibleOpen.forEach(issue => {
@@ -3771,7 +3776,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/health") {
     ensureStorage();
     const summary = healthStateSummary || summarizeStateForHealth(readState()), auth = readAuth(), embodiedPlugin = findEmbodiedInvocation(), officialLerobot = inspectOfficialLerobotRuntime();
-    sendJson(res, 200, { ok: true, service: "embodied-teleoperation", version: SERVICE_VERSION, profile: "teleoperation", port, storage: "sqlite-wal", uploadMode: "resumable-chunks", importRollback: "resume-preserving-uploaded-files", serverDirectoryScan: "worker-thread", qualityManifestScan: "worker-thread", backgroundTasks: "durable-single-worker", storageReconcile: "enabled", qcEngine: "evidence-v3-embodied", embodiedPlugin: embodiedPlugin ? "available" : "missing", annotationUnit: "episode-auto-import-or-task-manual", annotationAutoImport: "annotations-jsonl-and-lerobot-metadata", importPresetDetection: "auto-with-manual-override", ingestionPolicy: "preset-specific-required-groups", hdf5ImportMode: "server-directory-episode-aggregation", hdf5SequencePreset: "matching-cable-frames-folder-as-episode", episodePreview: "on-demand-four-camera-h264-cache", episodeSignals: "state-action-numeric-v1", previewConcurrency: 1, previewMaxWidth: 640, previewCache: "work/previews/asset/fingerprint", qcPolicy: "after-all-registered-originals-uploaded", assetDeleteScopes: "selection-bundle-folder", pipelineProgress: "upload-clean-qc-preview-annotation-conversion", stateCompaction: "closed-issues-and-qc-result-samples", uploadSessionRetention: 100, assetPageSize: 300, deliveryUnit: "episode-with-views", deliveryFormat: TRAINING_DELIVERY_FORMAT, deliveryFormats: [TRAINING_DELIVERY_FORMAT, "MCAP JSON + original videos", "Zarr v2"], deliveryConversion: "hdf5-sequence-native-or-official-lerobot-v3-loaded-and-dataloader-verified", officialLerobotRuntime: officialLerobot.status, officialLerobotVersion: officialLerobot.version, officialLerobotExpectedVersion: officialLerobot.expectedVersion, officialLerobotVerificationRequired: true, manifestPolicy: "one-per-batch", pipelineTemplate: "V6", pipelineV5Enabled: false, pipelineNodes: V6_WORKFLOW_GROUPS.reduce((sum, group) => sum + group.nodes.length, 0), engineOperators: engineOperatorCatalog(embodiedPlugin).map(item => ({ id: item.id, status: item.status })), workflowStages: WORKFLOW_STAGES.map(item => item.id), issueClosure: "server-evidence-required", productionWorkflow: "task-asset-acceptance", authMode: "local", accessControl: "role-domain-and-owner-grants", setupRequired: auth.users.length === 0, accounts: auth.users.length, ...summary });
+    sendJson(res, 200, { ok: true, service: "embodied-teleoperation", version: SERVICE_VERSION, profile: "teleoperation", port, storage: "sqlite-wal", uploadMode: "resumable-chunks", importRollback: "resume-preserving-uploaded-files", serverDirectoryScan: "worker-thread-parallel-sha256", qualityManifestScan: "worker-thread", qcEvidenceCache: "sqlite-sha256-and-metadata", backgroundTasks: "durable-single-worker-coalesced-progress", storageReconcile: "enabled", qcEngine: "evidence-v3-embodied-sampled", embodiedPlugin: embodiedPlugin ? "available" : "missing", annotationUnit: "episode-auto-import-or-task-manual", annotationAutoImport: "annotations-jsonl-and-lerobot-metadata", importPresetDetection: "auto-with-manual-override", ingestionPolicy: "preset-specific-required-groups", hdf5ImportMode: "server-directory-episode-aggregation", hdf5SequencePreset: "matching-cable-frames-folder-as-episode", episodePreview: "on-demand-four-camera-h264-cache", episodeSignals: "state-action-numeric-v1", previewConcurrency: 1, previewMaxWidth: 480, previewCache: "work/previews/asset/fingerprint", qcPolicy: "after-all-registered-originals-uploaded", assetDeleteScopes: "selection-bundle-folder", pipelineProgress: "upload-clean-qc-preview-annotation-conversion", stateCompaction: "closed-issues-and-qc-result-samples", uploadSessionRetention: 100, assetPageSize: 300, deliveryUnit: "episode-with-views", deliveryFormat: TRAINING_DELIVERY_FORMAT, deliveryFormats: [TRAINING_DELIVERY_FORMAT, "MCAP JSON + original videos", "Zarr v2"], deliveryConversion: "hdf5-sequence-native-or-official-lerobot-v3-loaded-and-dataloader-verified", officialLerobotRuntime: officialLerobot.status, officialLerobotVersion: officialLerobot.version, officialLerobotExpectedVersion: officialLerobot.expectedVersion, officialLerobotVerificationRequired: true, manifestPolicy: "one-per-batch", pipelineTemplate: "V6", pipelineV5Enabled: false, pipelineNodes: V6_WORKFLOW_GROUPS.reduce((sum, group) => sum + group.nodes.length, 0), engineOperators: engineOperatorCatalog(embodiedPlugin).map(item => ({ id: item.id, status: item.status })), workflowStages: WORKFLOW_STAGES.map(item => item.id), issueClosure: "server-evidence-required", productionWorkflow: "task-asset-acceptance", authMode: "local", accessControl: "role-domain-and-owner-grants", setupRequired: auth.users.length === 0, accounts: auth.users.length, ...summary });
     return;
   }
   if (await handleApi(req, res, pathname, url)) return;

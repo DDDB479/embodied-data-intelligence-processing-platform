@@ -1432,7 +1432,7 @@
           [button class="btn" id="qcExportIssues"][i data-lucide="file-warning"][/i]导出问题明细[/button]
           [button class="btn primary" id="qcRunBtn"][i data-lucide="play-circle"][/i]开始质检[/button]
         [/div]
-        [div class="panel-sub" style="padding:0 18px 14px"]快速质检阈值 ${settings.thresholds?.['快速质检']??85} 分 · 标准质检阈值 ${settings.thresholds?.['标准质检']??90} 分 · 全量质检阈值 ${settings.thresholds?.['全量质检']??93} 分 · 当前规则由服务端执行并留存快照[/div]
+        [div class="panel-sub" style="padding:0 18px 14px"]快速每 Episode 均匀解码 20 帧 · 标准约 10%（20-100 帧）· 全量逐帧审核 · 阈值分别为 ${settings.thresholds?.['快速质检']??85} / ${settings.thresholds?.['标准质检']??90} / ${settings.thresholds?.['全量质检']??93} 分[/div]
       [/section]
       [section class="panel qc-score-panel" style="margin-top:17px"]
         [div class="panel-head"][div][div class="panel-title"]质量分数分布[/div][div class="panel-sub"]按每个资产最新一次质检结果统计，避免重复批次放大样本[/div][/div][/div]

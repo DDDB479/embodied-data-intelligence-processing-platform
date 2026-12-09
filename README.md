@@ -1,6 +1,6 @@
 # 具身遥操数据处理平台
 
-本目录是从 `v3.7.0` 复制出的独立遥操处理产品线，当前补丁版本 `3.7.0-teleop.2`，默认端口 `4174`，迁移边界和数据迁移步骤见 [TELEOP_MIGRATION.md](TELEOP_MIGRATION.md)。
+本目录是从 `v3.7.0` 复制出的独立遥操处理产品线，当前补丁版本 `3.7.0-teleop.3`，默认端口 `4174`，迁移边界和数据迁移步骤见 [TELEOP_MIGRATION.md](TELEOP_MIGRATION.md)，性能基线与跨主机优化任务见 [性能优化交接](docs/PERFORMANCE_OPTIMIZATION.md)。
 
 **具身遥操数据处理平台 · 遥控操作数据**
 
@@ -10,7 +10,7 @@
 
 **GitHub 稳定快照：`v3.7.0` · 2026-12-03 · 支持从 `1fb00bd` 快进升级**
 
-[界面预览](#界面预览) · [本轮升级](#本轮升级) · [业务流程](#业务流程) · [快速开始](#快速开始) · [输出格式](#输出格式) · [升级旧版本](docs/UPGRADE.md) · [测试与证据](#测试与证据)
+[界面预览](#界面预览) · [本轮升级](#本轮升级) · [业务流程](#业务流程) · [快速开始](#快速开始) · [输出格式](#输出格式) · [性能优化交接](docs/PERFORMANCE_OPTIMIZATION.md) · [升级旧版本](docs/UPGRADE.md) · [测试与证据](#测试与证据)
 
 [![平台质量总览：遥操数据接入、质检、标注与交付工作台](docs/screenshots/10-overview-current.png)](docs/screenshots/10-overview-current.png)
 
@@ -194,7 +194,7 @@ E:\遥操数据\matching_cable\
 
 平台把每个包含 HDF5 帧的目录登记为一个 Episode，源文件保留在原位置，不复制出第二份 10 GB 数据。浏览器通道检测到超过 200 个纯 HDF5 文件时会阻止逐文件登记，避免生成上万个资产和上传会话。
 
-在“Episode 浏览”中点击“生成”或“生成全部预览”，平台会从原始 HDF5 读取四路 RGB，生成 640 宽的四路 H.264 预览和首中末缩略图。生成任务使用平台唯一后台 worker，同一时间只编码一个 Episode；缓存位于 `work/previews/<资产编号>/<源指纹>/`，源文件变化后自动失效。页面默认四宫格同步播放，移动端自动切换单机位，视频接口支持 HTTP Range。
+在“Episode 浏览”中点击“生成”或“生成全部预览”，平台会从原始 HDF5 读取四路 RGB，生成 480 宽的四路 H.264 预览和首中末缩略图。生成任务使用平台唯一后台 worker，同一时间只编码一个 Episode；缓存位于 `work/previews/<资产编号>/<源指纹>/`，源文件变化后自动失效。页面默认四宫格同步播放，移动端自动切换单机位，视频接口支持 HTTP Range。
 
 `matching_cable` 预设按 `master/joint_position` → `action`、`puppet/joint_position` → `observation.state` 映射。四路 RGB 转为视频，两路深度图执行可解码校验；跨帧时间戳、NaN/Inf、关节维度与重复时间戳会进入质检证据。通过门禁和审核后可直接生成官方 LeRobot v3.0，不再依赖外部 Embodied Data 转换插件。
 

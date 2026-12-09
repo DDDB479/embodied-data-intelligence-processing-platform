@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -296,13 +297,20 @@ def ensure_v21_metadata(dataset: Path) -> dict:
 
 def dataset_fingerprint(dataset: Path) -> str:
     result = hashlib.sha256()
+    records = []
     for folder in ("meta", "data", "videos"):
         for file in sorted((dataset / folder).rglob("*")):
             if not file.is_file():
                 continue
-            relative = file.relative_to(dataset).as_posix()
-            result.update(relative.encode("utf-8") + b"\0")
-            result.update(digest(file).encode("ascii") + b"\0")
+            records.append((file.relative_to(dataset).as_posix(), file))
+    def hash_record(record):
+        relative, file = record
+        return relative, digest(file)
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(records)))) as executor:
+        hashes = list(executor.map(hash_record, records))
+    for relative, file_hash in hashes:
+        result.update(relative.encode("utf-8") + b"\0")
+        result.update(file_hash.encode("ascii") + b"\0")
     return result.hexdigest()
 
 
