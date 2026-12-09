@@ -78,6 +78,10 @@ for index, timestamp in enumerate([0, 50, 100]):
     }
     assert.equal(previewResult.status, 'succeeded', JSON.stringify(previewResult));
     assert.equal(previewResult.completed, 3);
+    const previewEvents = await request(port, 'GET', `/api/jobs/${previewJob.body.job.id}/events?limit=20`, null, cookie);
+    assert.equal(previewEvents.status, 200);
+    assert.ok(previewEvents.body.events.length > 0);
+    assert.equal(previewEvents.body.events[0].completed, 3);
     const previewStatus = await request(port, 'GET', `/api/episodes/${assetIds[0]}/preview/status`, null, cookie);
     assert.equal(previewStatus.status, 200);
     assert.equal(previewStatus.body.status, 'ready');
@@ -99,6 +103,12 @@ for index, timestamp in enumerate([0, 50, 100]):
     const qc = await request(port, 'POST', '/api/qc/run', { scope: '全部数据', template: '标准质检', targetIds: assetIds }, cookie);
     assert.equal(qc.status, 201, JSON.stringify(qc.body));
     assert.equal(qc.body.assets[0].status, '已通过');
+    const sourceCacheManifests = [];
+    const sourceCacheRoot = path.join(dataDir, 'source-cache', 'hdf5');
+    for (const assetDir of fs.readdirSync(sourceCacheRoot)) {
+      for (const fingerprint of fs.readdirSync(path.join(sourceCacheRoot, assetDir))) sourceCacheManifests.push(path.join(sourceCacheRoot, assetDir, fingerprint, 'manifest.json'));
+    }
+    assert.ok(sourceCacheManifests.some(file => fs.existsSync(file)), 'QC should prepare a verified NVMe source cache');
     const generated = await request(port, 'POST', '/api/annotations/generate', {}, cookie);
     assert.equal(generated.status, 201);
     assert.equal(generated.body.annotations.length, 1);

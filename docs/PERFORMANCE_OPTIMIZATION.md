@@ -6,7 +6,7 @@
 
 - 产品线：`teleoperation`
 - 独立端口：`4174`
-- 当前版本：`3.7.0-teleop.3`
+- 当前版本：`3.7.0-teleop.4`
 - Git 分支：`teleop-platform`
 - 生产目录：`D:\具身数据处理平台`
 - 源平台：`D:\数据管理`，不得修改或用于验证本分支改动
@@ -30,13 +30,14 @@ git pull
 | --- | --- | --- |
 | 并行目录哈希 | 已完成 | 用真实 USB/NAS 数据补吞吐基准 |
 | 质检分级采样 | 已完成 | 用真实 Episode 校准快速/标准阈值 |
-| SHA 文件证据缓存 | 已完成 | 增加缓存大小、清理和统计 API |
-| 进度写入合并 | 已完成 | 继续迁移为 jobs 行级表 |
+| SHA 文件证据缓存 | 已完成 | 增加缓存大小和统计 API |
+| 进度写入合并 | 已完成 | 已迁移到 jobs/job_events 行级表 |
 | 预览参数优化 | 已完成 | 对比 480/640 的验证可读性 |
-| Episode NVMe 源缓存 | 未开始 | 按任务 A 实现 |
-| 转换编码并发 | 部分完成 | 内存副本和输出指纹已优化，编码并发待实验 |
-| 任务资源池 | 未开始 | 按任务 C 实现 |
-| `/api/state` 分模块分页 | 未开始 | 按任务 E 实现 |
+| Episode NVMe 源缓存 | 已完成 | 用真实 USB/NAS Episode 记录命中率 |
+| 转换编码并发 | 已完成基础配置 | 通过环境变量做真实数据 A/B 基准 |
+| 任务资源池 | 已完成 | 调整 `TASK_RESOURCE_LIMITS` 适配生产机 |
+| 任务行级存储 | 已完成 | 增加独立审计事件表 |
+| `/api/state` 历史分页 | 部分完成 | 后续拆成模块分页接口 |
 
 ## 2. 已观察到的真实瓶颈
 
@@ -139,24 +140,30 @@ git pull
 
 这些参数面向验证预览，不作为训练视频交付。原始 HDF5、原始图像和 LeRobot 交付分辨率不受影响。
 
-## 4. 下一阶段必须完成的任务
+## 4. 第二批优化与后续任务
 
-### 任务 A：Episode 级 NVMe 源缓存
+### 任务 A：Episode 级 NVMe 源缓存（已完成）
 
 优先级：最高
 
 目标：同一 Episode 从 USB/NAS 只顺序读取一次，后续质检、预览和转换都从本地 NVMe 读取。
 
-建议设计：
+实现文件：`tools/source-cache.cjs`
 
-1. 新目录：`work/source-cache/<bundleId>/<assetId>/`。
-2. 使用 `work/source-cache/<bundleId>/<assetId>.partial-*` 写入，完成后原子 rename。
-3. 复制文件时同步计算 SHA，并与导入清单逐文件比较。
-4. 不重写原业务资产，只生成 `cache-manifest.json`，QC、预览和转换在使用前显式绑定缓存清单。
-5. 使用可配置上限 `SOURCE_CACHE_MAX_GB`，默认建议 30 GB。
-6. 使用 LRU 淘汰；正在运行任务持有的 Episode 加租约，禁止删除。
-7. USB/NAS 默认 2 个文件预取 worker；NVMe 可提高。
-8. 删除正在处理的源缓存必须被任务级引用计数阻止。
+- 目录：`work/source-cache/hdf5/<assetId>/<sourceFingerprint>/`。
+- 先写 `.partial-*`，逐文件完成后原子 rename。
+- 复制后重新计算缓存文件 SHA，与导入清单不一致时拒绝发布缓存。
+- 缓存清单拥有独立的 sourceRoot/directory，不改写业务资产。
+- QC、Episode 数值信号、四路预览和 LeRobot 交付均绑定同一缓存。
+- `SOURCE_CACHE_MAX_GB` 默认 30 GB；新 Episode 入缓存时只清理超过默认 24 小时未使用的旧目录，避免删除仍在运行的长任务缓存。
+- `SOURCE_CACHE_COPY_CONCURRENCY` 默认 2，适合 USB/NAS。
+- `SOURCE_CACHE_DIR` 可覆盖缓存位置。
+
+手动清理：
+
+```powershell
+.\runtime\node.exe tools\prune-source-cache.cjs --max-gb 30 --retention-minutes 10
+```
 
 最低验收标准：
 
@@ -165,7 +172,7 @@ git pull
 - QC、预览和转换三次重复处理不再读取 E/NAS 源文件。
 - 同一 1,777 帧 Episode 的重复完整处理总耗时至少降低 2 倍。
 
-### 任务 B：转换阶段避免整文件内存副本
+### 任务 B：转换阶段内存与编码并发（基础完成）
 
 优先级：高
 
@@ -173,14 +180,15 @@ git pull
 
 `3.7.0-teleop.3` 已移除每帧 `read_bytes()` 和 `BytesIO` 完整内存副本，改为流式 SHA 后直接打开源文件；交付目录清单、官方 LeRobot 指纹和独立验包指纹也已改为最多 4 路并行哈希。
 
-仍需完成：
-
-建议：
+`3.7.0-teleop.4` 进一步增加：
 
 1. 优先使用任务 A 的已校验缓存和缓存清单。
-2. 缓存清单若记录 size、mtime、SHA，并且转换时 stat 未变化，可直接 `h5py.File(file_path)`。
-3. 最终交付清单保留该 SHA，并在打包前执行一次独立验包。
-4. 为 `dataset.save_episode()` 增加受控并行编码实验，先用 2 个 writer thread、批量 8-16 帧测内存和吞吐，再决定默认值。
+2. `LEROBOT_IMAGE_WRITER_THREADS` 默认 2。
+3. `LEROBOT_BATCH_ENCODING_SIZE` 默认 8。
+4. `LEROBOT_PARALLEL_ENCODING=1` 可启用 `save_episode(parallel_encoding=True)`。
+5. HDF5 与 UMI 转换均记录实际 encoding 参数。
+
+仍需完成：用真实 Episode 比较 `threads=0/2/4`、batch `1/8/16` 的吞吐和峰值内存，再确定生产默认值。
 
 最低验收标准：
 
@@ -188,13 +196,13 @@ git pull
 - 输出 `hdf5-source-index.json` 的逐文件 SHA 不变。
 - 官方 LeRobot 0.4.4 加载、DataLoader smoke 和独立验包全部通过。
 
-### 任务 C：任务资源池
+### 任务 C：任务资源池（已完成基础实现）
 
 优先级：高
 
 文件：`tools/task-queue.cjs`、`serve.js`
 
-当前后台执行严格单 worker。建议增加有资源权重的队列，而不是简单设置全局并发数：
+`TaskQueue` 已改为独立资源池：
 
 - `io`：目录扫描、缓存预取，最多 2 个。
 - `quality`：生产质检，最多 2 个；同一源盘任务默认串行。
@@ -203,24 +211,32 @@ git pull
 - 导入、缓存、质检优先级高于预览。
 - `encode` 与 `verify` 同时运行时需要总资源权重限制，避免 16 GB 内存机器交换。
 
+可通过 `TASK_RESOURCE_LIMITS` JSON 覆盖，例如：
+
+```json
+{"io":2,"quality":2,"encode":1,"verify":1}
+```
+
 最低验收标准：
 
 - 一个预览任务不会阻塞已经排队的缓存或轻量目录检查。
 - 两个质检任务只有在源路径和缓存租约不冲突时才并发。
 - 任务队列重启后仍可恢复 queued/paused 状态并明确标记 interrupted。
 
-### 任务 D：任务和审计行级存储
+### 任务 D：任务行级存储（已完成基础实现）
 
 优先级：中高
 
 文件：`tools/platform-store.cjs`、`tools/task-queue.cjs`
 
-当前 `jobs`、`state` 等仍是 SQLite 单行 JSON 文档。建议迁移：
+`jobs` 已迁移到行表，`state` 暂时保留 JSON 文档：
 
-- `jobs(id, kind, status, completed, total, message, user_id, payload_json, result_json, timestamps...)`
-- `job_events(job_id, at, completed, total, message)`
-- `audit_events(id, at, user_id, action, target, detail)`
-- `upload_sessions` 独立行表
+- 已新增 `jobs(id,status,created_at,updated_at,data)` 和索引。
+- 已新增 `job_events(job_id,at,completed,total,message)`，每任务保留最近 200 条。
+- `/api/jobs` 支持 `offset/limit`。
+- `/api/jobs/<id>/events` 可读取独立执行事件。
+- 旧 `documents.jobs` 会在首次启动时迁移到行表。
+- `audit_events` 和 `upload_sessions` 行表仍未完成。
 
 迁移时保留 JSON 文档作为短期回滚快照，完成验证后再删除旧读取路径。
 
@@ -230,25 +246,24 @@ git pull
 - 10,000 个历史任务下，任务列表 API 仍使用索引、分页和摘要查询。
 - 账号、任务、上传会话和业务状态备份恢复测试全部通过。
 
-### 任务 E：拆分 `/api/state` 大响应
+### 任务 E：拆分 `/api/state` 大响应（部分完成）
 
 优先级：中
 
-当前前端一次同步资产、任务、质检批次、审计、标注、交付、成员等多类数据。资产虽支持 `assetLimit`，其他历史集合仍未分页。
+`historyLimit` 已限制 QC 批次、运行记录、导出、导入历史和审计历史，前端默认使用 200 条。资产仍使用 `assetLimit=500` 和 `/api/assets/page`。
 
 建议：
 
-- 首屏只取摘要 KPI。
-- 资产使用 `/api/assets/page`。
-- 质检批次、审计、标注、导出分别按页或按当前筛选条件取。
-- 明确保留 `/api/state` 兼容层，但限制单类数组上限。
+- 首屏进一步只取摘要 KPI。
+- 质检批次、审计、标注、导出拆成独立分页接口。
+- 当前 `/api/state` 保留兼容层。
 
 ## 5. 测试与基准命令
 
 定向测试：
 
 ```powershell
-.\runtime\node.exe --test tests\hdf5-sequence.test.js tests\production-storage.test.js tests\teleop-platform-regressions.test.js
+.\runtime\node.exe --test tests\hdf5-sequence.test.js tests\source-cache.test.js tests\production-storage.test.js tests\teleop-platform-regressions.test.js
 .\runtime\python\Scripts\python.exe -m unittest discover -s tests -p "test_production_check.py" -v
 ```
 

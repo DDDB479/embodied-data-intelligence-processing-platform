@@ -1,6 +1,6 @@
 # 具身遥操数据处理平台
 
-本目录是从 `v3.7.0` 复制出的独立遥操处理产品线，当前补丁版本 `3.7.0-teleop.3`，默认端口 `4174`，迁移边界和数据迁移步骤见 [TELEOP_MIGRATION.md](TELEOP_MIGRATION.md)，性能基线与跨主机优化任务见 [性能优化交接](docs/PERFORMANCE_OPTIMIZATION.md)。
+本目录是从 `v3.7.0` 复制出的独立遥操处理产品线，当前补丁版本 `3.7.0-teleop.4`，默认端口 `4174`，迁移边界和数据迁移步骤见 [TELEOP_MIGRATION.md](TELEOP_MIGRATION.md)，性能基线与跨主机优化任务见 [性能优化交接](docs/PERFORMANCE_OPTIMIZATION.md)。
 
 **具身遥操数据处理平台 · 遥控操作数据**
 
@@ -193,6 +193,8 @@ E:\遥操数据\matching_cable\
 ```
 
 平台把每个包含 HDF5 帧的目录登记为一个 Episode，源文件保留在原位置，不复制出第二份 10 GB 数据。浏览器通道检测到超过 200 个纯 HDF5 文件时会阻止逐文件登记，避免生成上万个资产和上传会话。
+
+首次质检、预览或交付时，平台会把当前 Episode 以最多 2 路并发镜像到本地 NVMe 源缓存，逐文件复核 SHA-256，并在后续质检、数值信号、预览和转换中复用。默认缓存上限 30 GB，可通过 `SOURCE_CACHE_MAX_GB`、`SOURCE_CACHE_COPY_CONCURRENCY` 和 `SOURCE_CACHE_DIR` 调整。
 
 在“Episode 浏览”中点击“生成”或“生成全部预览”，平台会从原始 HDF5 读取四路 RGB，生成 480 宽的四路 H.264 预览和首中末缩略图。生成任务使用平台唯一后台 worker，同一时间只编码一个 Episode；缓存位于 `work/previews/<资产编号>/<源指纹>/`，源文件变化后自动失效。页面默认四宫格同步播放，移动端自动切换单机位，视频接口支持 HTTP Range。
 

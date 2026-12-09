@@ -76,8 +76,28 @@ class PlatformStore {
     }
     this.db = new DatabaseSync(this.file);
     this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        data TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS jobs_status_created ON jobs(status, created_at DESC);
+      CREATE TABLE IF NOT EXISTS job_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        job_id TEXT NOT NULL,
+        at TEXT NOT NULL,
+        completed INTEGER NOT NULL DEFAULT 0,
+        total INTEGER NOT NULL DEFAULT 0,
+        message TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS job_events_job_at ON job_events(job_id, id DESC);
+    `);
     if (this.db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') throw new Error('数据库完整性检查失败，请恢复备份。');
     for (const name of ['state', 'auth', 'jobs', 'uploads']) this.read(name);
+    this.migrateJobs();
   }
   read(name) {
     const row = this.db.prepare('SELECT revision,data FROM documents WHERE name=?').get(name);
@@ -109,6 +129,61 @@ class PlatformStore {
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     for (const [value, name] of committed) this.track(value, name);
+  }
+  migrateJobs() {
+    const legacy = this.read('jobs');
+    if (!Array.isArray(legacy) || !legacy.length) return;
+    const backupDir = path.join(this.directory, 'backups');
+    fs.mkdirSync(backupDir, { recursive: true });
+    fs.writeFileSync(path.join(backupDir, `before-jobs-table-${Date.now()}.json`), JSON.stringify(legacy, null, 2), 'utf8');
+    const insert = this.db.prepare('INSERT OR IGNORE INTO jobs(id,status,created_at,updated_at,data) VALUES(?,?,?,?,?)');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const job of legacy) {
+        if (!job?.id) continue;
+        const createdAt = String(job.createdAt || new Date().toISOString());
+        insert.run(job.id, String(job.status || 'queued'), createdAt, String(job.updatedAt || job.finishedAt || job.startedAt || createdAt), JSON.stringify(job));
+      }
+      this.db.prepare("UPDATE documents SET revision=revision+1,data='[]' WHERE name='jobs'").run();
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  listJobs() {
+    return this.db.prepare('SELECT data FROM jobs ORDER BY created_at DESC').all().map(row => JSON.parse(row.data));
+  }
+  saveJob(job) {
+    if (!job?.id) throw new Error('后台任务缺少 id');
+    const createdAt = String(job.createdAt || new Date().toISOString());
+    const updatedAt = String(job.updatedAt || new Date().toISOString());
+    job.createdAt = createdAt; job.updatedAt = updatedAt;
+    this.db.prepare(`INSERT INTO jobs(id,status,created_at,updated_at,data) VALUES(?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at,data=excluded.data`).run(job.id, String(job.status || 'queued'), createdAt, updatedAt, JSON.stringify(job));
+    return job;
+  }
+  deleteJob(id) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const removed = this.db.prepare('SELECT data FROM jobs WHERE id=?').get(id);
+      this.db.prepare('DELETE FROM job_events WHERE job_id=?').run(id);
+      this.db.prepare('DELETE FROM jobs WHERE id=?').run(id);
+      this.db.exec('COMMIT');
+      return removed ? JSON.parse(removed.data) : null;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  recordJobEvent(job) {
+    this.db.prepare('INSERT INTO job_events(job_id,at,completed,total,message) VALUES(?,?,?,?,?)').run(
+      job.id, String(job.updatedAt || new Date().toISOString()), Number(job.completed || 0), Number(job.total || 0), String(job.message || ''),
+    );
+    this.db.prepare('DELETE FROM job_events WHERE job_id=? AND id NOT IN (SELECT id FROM job_events WHERE job_id=? ORDER BY id DESC LIMIT 200)').run(job.id, job.id);
+  }
+  jobEvents(id, limit = 100) {
+    return this.db.prepare('SELECT at,completed,total,message FROM job_events WHERE job_id=? ORDER BY id DESC LIMIT ?').all(id, Math.max(1, Math.min(500, Number(limit || 100))));
   }
   checkpoint(destination) {
     this.db.prepare('VACUUM INTO ?').run(destination);

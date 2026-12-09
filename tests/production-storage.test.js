@@ -96,7 +96,24 @@ test('queued work is durable, deduplicated and restart-interrupted work requires
   assert.equal(reopened.list().find(job => job.id === retry.id).status, 'succeeded');
 });
 
-test('background progress updates are coalesced instead of rewriting the jobs document per frame', async t => {
+test('legacy jobs document migrates into the indexed row store once', t => {
+  const directory = temporary(t), store = openStore(directory, defaults);
+  const legacy = [{ id: 'JOB-LEGACY', key: 'legacy-key', kind: 'quality', payload: {}, userId: 'U', userName: 'Tester', sessionVersion: 1, status: 'succeeded', completed: 1, total: 1, message: 'done', createdAt: '2026-01-01T00:00:00.000Z' }];
+  store.db.prepare('DELETE FROM jobs').run();
+  store.db.prepare("UPDATE documents SET data=? WHERE name='jobs'").run(JSON.stringify(legacy));
+  store.close();
+  const reopened = openStore(directory, defaults); t.after(() => reopened.close());
+  assert.equal(reopened.listJobs().length, 1);
+  assert.equal(reopened.listJobs()[0].id, 'JOB-LEGACY');
+  assert.equal(reopened.db.prepare('SELECT COUNT(*) AS count FROM jobs').get().count, 1);
+  assert.deepEqual(reopened.read('jobs'), []);
+  reopened.deleteJob('JOB-LEGACY');
+  reopened.close();
+  const afterDelete = openStore(directory, defaults); t.after(() => afterDelete.close());
+  assert.equal(afterDelete.listJobs().length, 0);
+});
+
+test('background jobs use row storage and coalesce progress events instead of rewriting the jobs document', async t => {
   const directory = temporary(t), store = openStore(directory, defaults); t.after(() => store.close());
   const revision = () => store.db.prepare("SELECT revision FROM documents WHERE name='jobs'").get().revision;
   const before = revision();
@@ -110,8 +127,40 @@ test('background progress updates are coalesced instead of rewriting the jobs do
   queue.stopped = false;
   await queue.drain();
   queue.stop();
-  assert.ok(revision() - before < 12, `expected coalesced writes, got ${revision() - before}`);
+  assert.equal(revision(), before);
+  assert.equal(store.listJobs().length, 1);
+  const eventCount = store.db.prepare('SELECT COUNT(*) AS count FROM job_events').get().count;
+  assert.ok(eventCount < 12, `expected coalesced events, got ${eventCount}`);
   assert.equal(queue.list()[0].status, 'succeeded');
+});
+
+test('background queue runs independent resource pools concurrently', async t => {
+  const store = openStore(temporary(t), defaults); t.after(() => store.close());
+  const active = { io: 0, quality: 0, encode: 0, verify: 0 };
+  const maximum = { io: 0, quality: 0, encode: 0, verify: 0 };
+  const queue = new TaskQueue(store, async job => {
+    const resource = job.resourceClass;
+    active[resource]++;
+    maximum[resource] = Math.max(maximum[resource], active[resource]);
+    await new Promise(resolve => setTimeout(resolve, 45));
+    active[resource]--;
+    return { resource };
+  });
+  queue.stop();
+  const user = { id: 'U-RESOURCE', name: 'Tester', sessionVersion: 1 };
+  queue.enqueue('quality', { targetIds: ['Q1'] }, user);
+  queue.enqueue('quality', { targetIds: ['Q2'] }, user);
+  queue.enqueue('preview', { assetId: 'P1' }, user);
+  queue.enqueue('verify', { exportId: 'V1' }, user);
+  queue.stopped = false;
+  const draining = queue.drain();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(maximum.quality, 2);
+  assert.equal(maximum.encode, 1);
+  assert.equal(maximum.verify, 1);
+  await draining;
+  queue.stop();
+  assert.ok(queue.list().every(job => job.status === 'succeeded'));
 });
 
 test('queued background tasks can pause, resume and be deleted', t => {

@@ -57,6 +57,11 @@ test('state filters cross-domain annotation history and supports asset paginatio
     assert.equal(pageState.body.assets.length, 1);
     assert.equal(pageState.body.assetTotal, 2);
     assert.equal(pageState.body.assetsTruncated, true);
+    const historyState = await request(port, 'GET', '/api/state?assetLimit=1&historyLimit=1', null, cookie);
+    assert.equal(historyState.body.historyLimit, 1);
+    assert.ok(historyState.body.qcBatches.length <= 1);
+    assert.ok(historyState.body.runs.length <= 1);
+    assert.ok(historyState.body.exports.length <= 1);
     const page = await request(port, 'GET', '/api/assets/page?offset=1&limit=1', null, cookie);
     assert.equal(page.status, 200);
     assert.equal(page.body.assets.length, 1);

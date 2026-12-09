@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import hashlib
 import json
@@ -166,7 +167,7 @@ def verify_numeric_consistency(output: Path, expectations: dict[tuple[int, int],
     return {'checked': True, 'frameCount': len(expectations), 'fields': list(UMI_NUMERIC_FIELDS), 'mismatches': 0}
 
 
-def build_dataset(manifest: dict, output: Path):
+def build_dataset(manifest: dict, output: Path, encoding: dict | None = None):
     import av
     import numpy as np
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -184,11 +185,15 @@ def build_dataset(manifest: dict, output: Path):
             raise FileExistsError(f'Output directory is not empty: {output}')
         output.rmdir()
     output.parent.mkdir(parents=True, exist_ok=True)
+    encoding = encoding or {}
+    image_writer_threads = max(0, min(8, int(encoding.get('imageWriterThreads', 2))))
+    batch_encoding_size = max(1, min(64, int(encoding.get('batchEncodingSize', 8))))
+    parallel_encoding = bool(encoding.get('parallelEncoding', False))
     dataset = LeRobotDataset.create(
         repo_id=manifest.get('repoId') or 'local/umi-sessions', root=output, fps=fps_value,
         features=feature_definitions(first_video['width'], first_video['height']),
         robot_type='umi_single_hand', video_backend='pyav', vcodec='h264',
-        image_writer_processes=0, image_writer_threads=0, batch_encoding_size=1,
+        image_writer_processes=0, image_writer_threads=image_writer_threads, batch_encoding_size=batch_encoding_size,
         streaming_encoding=True,
     )
     total_frames = sum(len(read_csv(episode['required']['rgbTimestamps'])) for episode in episodes)
@@ -229,7 +234,7 @@ def build_dataset(manifest: dict, output: Path):
                     print('PROGRESS ' + json.dumps({'completed': completed, 'total': total_frames, 'stage': 'encode'}), file=sys.stderr, flush=True)
         if frame_count != len(rgb_time):
             raise ValueError(f'Episode {episode.get("episodeIndex")} has {frame_count} video frames but {len(rgb_time)} RGB timestamps')
-        dataset.save_episode(parallel_encoding=False)
+        dataset.save_episode(parallel_encoding=parallel_encoding)
         episode_records.append({'episode_index': output_index, 'source_session': episode.get('sessionId'), 'length': frame_count, 'instruction': instruction})
         annotation_lines.append({'episode_index': output_index, 'instruction': instruction})
         source_records.append({'episodeIndex': output_index, 'sourceEpisodeIndex': int(episode.get('episodeIndex', output_index)), 'sessionId': episode.get('sessionId'), 'files': verified_sources})
@@ -239,23 +244,28 @@ def build_dataset(manifest: dict, output: Path):
     numeric_consistency = verify_numeric_consistency(output, numeric_expectations)
     (output / 'annotations.jsonl').write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in annotation_lines), encoding='utf-8')
     (output / 'umi-source-index.json').write_text(json.dumps({'schemaVersion': 2, 'profile': 'umi-session-v1', 'fps': fps, 'episodes': episode_records, 'sourceFiles': source_records, 'source': camera_records}, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
-    return {'episodes': len(episode_records), 'frames': completed, 'fps': fps_value, 'cameras': [CAMERA_KEY], 'annotations': annotation_lines, 'sourceNumericConsistency': numeric_consistency}
+    return {
+        'episodes': len(episode_records), 'frames': completed, 'fps': fps_value, 'cameras': [CAMERA_KEY],
+        'annotations': annotation_lines, 'sourceNumericConsistency': numeric_consistency,
+        'encoding': {'imageWriterThreads': image_writer_threads, 'batchEncodingSize': batch_encoding_size, 'parallelEncoding': parallel_encoding},
+    }
 
 
 def write_inventory(root: Path):
-    files = []
-    for file in sorted(root.rglob('*')):
-        if file.is_file() and file.name != 'delivery-inventory.json':
-            files.append({'path': file.relative_to(root).as_posix(), 'sha256': digest(file), 'bytes': file.stat().st_size})
+    inventory_files = [file for file in sorted(root.rglob('*')) if file.is_file() and file.name != 'delivery-inventory.json']
+    def record(file):
+        return {'path': file.relative_to(root).as_posix(), 'sha256': digest(file), 'bytes': file.stat().st_size}
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(inventory_files)))) as executor:
+        files = list(executor.map(record, inventory_files))
     (root / 'delivery-inventory.json').write_text(json.dumps({'version': 1, 'files': files}, indent=2), encoding='utf-8')
 
 
-def convert(manifest_path: Path, output: Path, archive: Path, report_path: Path):
+def convert(manifest_path: Path, output: Path, archive: Path, report_path: Path, encoding: dict | None = None):
     started = time.perf_counter()
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
     if archive.exists():
         raise FileExistsError(f'Delivery archive already exists: {archive}')
-    summary = build_dataset(manifest, output)
+    summary = build_dataset(manifest, output, encoding)
     print('PROGRESS ' + json.dumps({'completed': summary['frames'], 'total': summary['frames'], 'stage': 'verify'}), file=sys.stderr, flush=True)
     verification = verify_v30(output)
     verification.update({'source_format': 'umi-session-v1', 'source_manifest': str(manifest_path), 'target_format_version': 'v3.0'})
@@ -298,9 +308,13 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--archive', type=Path, required=True)
     parser.add_argument('--report', type=Path, required=True)
+    parser.add_argument('--image-writer-threads', type=int, default=2)
+    parser.add_argument('--batch-encoding-size', type=int, default=8)
+    parser.add_argument('--parallel-encoding', action='store_true')
     args = parser.parse_args()
     try:
-        print(json.dumps(convert(args.manifest.resolve(), args.output.resolve(), args.archive.resolve(), args.report.resolve()), ensure_ascii=True))
+        encoding = {'imageWriterThreads': args.image_writer_threads, 'batchEncodingSize': args.batch_encoding_size, 'parallelEncoding': args.parallel_encoding}
+        print(json.dumps(convert(args.manifest.resolve(), args.output.resolve(), args.archive.resolve(), args.report.resolve(), encoding), ensure_ascii=True))
         return 0
     except Exception as error:
         result = {'ok': False, 'error': str(error), 'type': type(error).__name__}

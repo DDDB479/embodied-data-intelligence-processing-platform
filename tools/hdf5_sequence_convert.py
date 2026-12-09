@@ -182,7 +182,7 @@ def verify_numeric_consistency(output: Path, expectations: list[dict]) -> dict:
     return {'checked': True, 'frameCount': len(expected), 'fields': list(NUMERIC_SOURCE_FIELDS), 'mismatches': 0}
 
 
-def build_dataset(manifest: dict, output: Path):
+def build_dataset(manifest: dict, output: Path, encoding: dict | None = None):
     import h5py
     import numpy as np
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -202,11 +202,15 @@ def build_dataset(manifest: dict, output: Path):
             raise FileExistsError(f'输出目录已有内容：{output}')
         output.rmdir()
     output.parent.mkdir(parents=True, exist_ok=True)
+    encoding = encoding or {}
+    image_writer_threads = max(0, min(8, int(encoding.get('imageWriterThreads', 2))))
+    batch_encoding_size = max(1, min(64, int(encoding.get('batchEncodingSize', 8))))
+    parallel_encoding = bool(encoding.get('parallelEncoding', False))
     dataset = LeRobotDataset.create(
         repo_id=manifest.get('repoId') or 'local/hdf5-sequence', root=output, fps=fps,
         features=feature_definitions(shapes), robot_type='dual_arm_teleoperation',
         video_backend='pyav', vcodec='h264', image_writer_processes=0,
-        image_writer_threads=0, batch_encoding_size=1, streaming_encoding=True,
+        image_writer_threads=image_writer_threads, batch_encoding_size=batch_encoding_size, streaming_encoding=True,
     )
     episode_records, annotation_lines, source_records, numeric_expectations = [], [], [], []
     total_frames = sum(len(episode['files']) for episode in episodes)
@@ -258,14 +262,18 @@ def build_dataset(manifest: dict, output: Path):
             completed_frames += 1
             if completed_frames % 50 == 0 or completed_frames == total_frames:
                 print('PROGRESS ' + json.dumps({'completed': completed_frames, 'total': total_frames, 'stage': 'encode'}), file=sys.stderr, flush=True)
-        dataset.save_episode(parallel_encoding=False)
+        dataset.save_episode(parallel_encoding=parallel_encoding)
         episode_records.append({'episode_index': output_index, 'source_episode_index': int(episode['episodeIndex']), 'length': len(episode['files']), 'instruction': instruction})
         annotation_lines.append({'episode_index': output_index, 'instruction': instruction})
     dataset.finalize()
     (output / 'annotations.jsonl').write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in annotation_lines), encoding='utf-8')
     numeric_consistency = verify_numeric_consistency(output, numeric_expectations)
     (output / 'hdf5-source-index.json').write_text(json.dumps({'schemaVersion': 1, 'fps': fps, 'timestampStepMs': step_ms, 'episodes': episode_records, 'sourceFiles': source_records}, ensure_ascii=False, indent=2), encoding='utf-8')
-    return {'episodes': len(episode_records), 'frames': sum(item['length'] for item in episode_records), 'fps': fps, 'cameras': CAMERAS, 'annotations': annotation_lines, 'sourceNumericConsistency': numeric_consistency}
+    return {
+        'episodes': len(episode_records), 'frames': sum(item['length'] for item in episode_records), 'fps': fps,
+        'cameras': CAMERAS, 'annotations': annotation_lines, 'sourceNumericConsistency': numeric_consistency,
+        'encoding': {'imageWriterThreads': image_writer_threads, 'batchEncodingSize': batch_encoding_size, 'parallelEncoding': parallel_encoding},
+    }
 
 
 def write_inventory(root: Path):
@@ -277,12 +285,12 @@ def write_inventory(root: Path):
     (root / 'delivery-inventory.json').write_text(json.dumps({'version': 1, 'files': files}, indent=2), encoding='utf-8')
 
 
-def convert(manifest_path: Path, output: Path, archive: Path, report_path: Path):
+def convert(manifest_path: Path, output: Path, archive: Path, report_path: Path, encoding: dict | None = None):
     started = time.perf_counter()
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
     if archive.exists():
         raise FileExistsError(f'交付 ZIP 已存在：{archive}')
-    summary = build_dataset(manifest, output)
+    summary = build_dataset(manifest, output, encoding)
     print('PROGRESS ' + json.dumps({'completed': summary['frames'], 'total': summary['frames'], 'stage': 'verify'}), file=sys.stderr, flush=True)
     verification = verify_v30(output)
     verification.update({'source_format': 'hdf5-frame-sequence', 'source_manifest': str(manifest_path), 'target_format_version': 'v3.0'})
@@ -325,9 +333,13 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--archive', type=Path, required=True)
     parser.add_argument('--report', type=Path, required=True)
+    parser.add_argument('--image-writer-threads', type=int, default=2)
+    parser.add_argument('--batch-encoding-size', type=int, default=8)
+    parser.add_argument('--parallel-encoding', action='store_true')
     args = parser.parse_args()
     try:
-        print(json.dumps(convert(args.manifest.resolve(), args.output.resolve(), args.archive.resolve(), args.report.resolve()), ensure_ascii=True))
+        encoding = {'imageWriterThreads': args.image_writer_threads, 'batchEncodingSize': args.batch_encoding_size, 'parallelEncoding': args.parallel_encoding}
+        print(json.dumps(convert(args.manifest.resolve(), args.output.resolve(), args.archive.resolve(), args.report.resolve(), encoding), ensure_ascii=True))
         return 0
     except Exception as error:
         result = {'ok': False, 'error': str(error), 'type': type(error).__name__}

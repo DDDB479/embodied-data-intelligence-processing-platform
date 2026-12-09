@@ -3,7 +3,9 @@ const path = require('node:path');
 const { parentPort, workerData } = require('node:worker_threads');
 const hdf5Sequence = require(path.join(__dirname, 'hdf5-sequence.cjs'));
 const umiData = require(path.join(__dirname, 'umi-data.cjs'));
+const sourceCache = require(path.join(__dirname, 'source-cache.cjs'));
 
+(async () => {
 try {
   const assets = Array.isArray(workerData?.assets) ? workerData.assets : [];
   const uploadDir = String(workerData?.uploadDir || '');
@@ -13,11 +15,16 @@ try {
   const fingerprints = {};
   const frames = [];
 
-  assets.forEach((asset, index) => {
+  for (const [index, asset] of assets.entries()) {
     const storedName = String(asset.serverFile?.storedName || '');
     const sourcePath = storedName ? path.join(uploadDir, storedName) : '';
     if (asset.format === 'HDF5_SEQUENCE' || asset.serverFile?.mode === 'external-hdf5-sequence') {
-      const sequence = hdf5Sequence.readSequenceManifest(sourcePath);
+      const cached = await sourceCache.ensureHdf5SequenceCache({
+        sourcePath, assetId: asset.id, cacheRoot: workerData?.sourceCacheDir,
+        maxBytes: workerData?.sourceCacheMaxBytes, copyConcurrency: workerData?.sourceCacheCopyConcurrency,
+        onProgress: item => parentPort.postMessage({ type: 'cache-progress', assetId: asset.id, assetName: asset.name, ...item }),
+      });
+      const sequence = hdf5Sequence.readSequenceManifest(cached.manifestPath);
       if (sequence.changed) {
         const changes = [...sequence.missingFiles.map(name => `缺失 ${name}`), ...sequence.extraFiles.map(name => `新增 ${name}`)];
         throw new Error(`HDF5 Episode ${asset.relativePath || asset.name} 文件集合或元数据已变化${changes.length ? `：${changes.slice(0, 10).join('、')}` : ''}`);
@@ -35,6 +42,7 @@ try {
         sourceFingerprint: sequence.currentFingerprint,
         expectedFingerprint: asset.serverFile?.sha256,
         sequenceProfile: sequence.profile,
+        sourceCacheHit: cached.cacheHit,
       });
     } else if (asset.format === 'UMI_SESSION' || asset.serverFile?.mode === 'external-umi-session') {
       const session = umiData.readUmiManifest(sourcePath);
@@ -75,10 +83,11 @@ try {
       });
     }
     parentPort.postMessage({ type: 'progress', completed: index + 1, total: assets.length, assetId: asset.id, assetName: asset.name });
-  });
+  }
 
   fs.writeFileSync(manifestFile, JSON.stringify({ assets: inspectionAssets, settings }));
   parentPort.postMessage({ type: 'result', result: { fingerprints, frames, assetCount: inspectionAssets.length } });
 } catch (error) {
   parentPort.postMessage({ type: 'error', error: { name: String(error?.name || 'Error'), message: String(error?.message || error) } });
 }
+})();
