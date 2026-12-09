@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-set "RULE_NAME=Embodied Data Quality Platform LAN 4173"
+set "RULE_NAME=Embodied Teleoperation Platform LAN 4174"
 
 fltmc >nul 2>&1
 if errorlevel 1 (

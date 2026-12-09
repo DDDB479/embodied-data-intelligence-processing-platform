@@ -247,7 +247,7 @@ const ENGINE_OPERATORS = [
 ];
 const DEEP_FORMATS = ["HDF5", "H5", "HDF5_SEQUENCE", "MCAP", "PARQUET", "ZIP", "LEROBOT"];
 const VIDEO_FORMATS = ["MP4", "MOV", "WEBM", "AVI"];
-const SERVICE_VERSION = "3.7.0-teleop.1";
+const SERVICE_VERSION = "3.7.0-teleop.2";
 const OFFICIAL_LEROBOT_VERSION = "0.4.4";
 const TRAINING_DELIVERY_FORMAT = "LeRobot v3.0";
 const loginFailures = new Map();

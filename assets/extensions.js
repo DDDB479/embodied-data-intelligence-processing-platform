@@ -233,7 +233,15 @@
     {id:'SmolVLA-RT-011',policy:'SmolVLA',type:'UMI',dataset:'Retail v2.6.0',datasetCount:3,status:'评测中',metric:'成功率 78.9%',updated:'2026/9/15'},
     {id:'GR00T-EGO-004',policy:'GR00T N1',type:'EGO',dataset:'Ego-Pretrain-CN v2.1.0',datasetCount:5,status:'已上线',metric:'成功率 83.5%',updated:'2026/9/13'}
   ];
-  const DATA_TYPES=['遥操'];
+  const PLATFORM_PROFILE=document.querySelector('meta[name="platform-profile"]')?.content||'all',TELEOP_ONLY=PLATFORM_PROFILE==='teleoperation';
+  const DATA_TYPES=TELEOP_ONLY?['遥操']:['UMI','EGO','遥操'];
+  function applyTeleopProfile(){
+    if(!TELEOP_ONLY)return;
+    document.querySelectorAll('#healthUmi,#healthEgo').forEach(node=>node.closest('.metric')?.remove());
+    const healthPanel=document.getElementById('healthRing')?.closest('.panel'),healthSub=healthPanel?.querySelector('.panel-sub');if(healthSub)healthSub.textContent='遥操数据真实验收表现';
+    document.querySelectorAll('select').forEach(select=>{for(const option of [...select.options]){const value=String(option.value||'').trim(),text=String(option.textContent||'').trim();if(['UMI','EGO'].includes(value)||['UMI','EGO'].includes(text)||/^(UMI|EGO)\s/.test(text))option.remove()}});
+    const taskType=document.getElementById('taskType');if(taskType){taskType.innerHTML='<option>遥操</option>';taskType.value='遥操'}
+  }
   const IMPORT_GROUPS=[
     {id:'meta',label:'元数据 / 配置',hint:'info、stats、标定、schema、任务配置'},
     {id:'trajectory',label:'轨迹 / 状态',hint:'Parquet、JSONL、CSV、MCAP、关节与传感器流'},
@@ -297,7 +305,7 @@
     const assets=getAssets(),allAssets=getAllAssets(),issues=extRead('embodiedIssues',[]),open=issues.filter(item=>item.status!=='已关闭'),qcAssets=assets.filter(item=>item.lastQcAt),scored=qcAssets.filter(item=>Number.isFinite(Number(item.score))),passed=qcAssets.filter(item=>item.status==='已通过');
     document.querySelector('#overviewContent .kpi-top')?.firstChild?.replaceWith('已执行质检平均分');
     const trendSubtitle=document.querySelector('.layout-top .panel .panel-sub');if(trendSubtitle)trendSubtitle.textContent='质检通过率随运行变化';
-    const healthSubtitle=document.querySelector('.layout-top .panel:nth-child(2) .panel-sub');if(healthSubtitle)healthSubtitle.textContent='三类数据已执行质检平均分';
+    const healthSubtitle=document.querySelector('.layout-top .panel:nth-child(2) .panel-sub');if(healthSubtitle)healthSubtitle.textContent=TELEOP_ONLY?'遥操数据已执行质检平均分':'三类数据已执行质检平均分';
     const average=scored.length?(scored.reduce((sum,item)=>sum+Number(item.score),0)/scored.length).toFixed(1):'--',passRate=qcAssets.length?`${(passed.length/qcAssets.length*100).toFixed(1)}%`:'--';
     const set=(id,value)=>{const node=document.getElementById(id);if(node)node.textContent=value};set('assetNavCount',assets.length);set('issueNavCount',open.length);set('overviewQualityScore',average);set('overviewPassedAssets',passed.length);set('overviewPassRate',passRate);set('overviewIssueCount',open.length);set('healthScore',average);
     const byType=type=>{const list=scored.filter(item=>item.type===type);return list.length?Number((list.reduce((sum,item)=>sum+Number(item.score),0)/list.length).toFixed(1)):null};[['UMI','healthUmi','healthUmiBar'],['EGO','healthEgo','healthEgoBar'],['遥操','healthTeleop','healthTeleopBar']].forEach(([type,label,bar])=>{const value=byType(type);set(label,value==null?'--':`${value}%`);const node=document.getElementById(bar);if(node)node.style.width=`${value||0}%`});
@@ -340,7 +348,7 @@
         [/div]
         [div class="ext-toolbar"]
           [div class="search"][i data-lucide="search"][/i][input id="intakeSearch" placeholder="搜索数据包、场景、节点或任务" /][/div]
-          [select class="filter-select" id="intakeType"][option value="all"]全部类型[/option][option]UMI[/option][option]EGO[/option][option]遥操[/option][/select]
+          [select class="filter-select" id="intakeType"][option value="all"]全部类型[/option]${DATA_TYPES.map(type=>`[option]${type}[/option]`).join('')}[/select]
           [select class="filter-select" id="intakeStatus"][option value="all"]全部状态[/option][option]可提交验收[/option][option]待质检[/option][option]待补齐[/option][option]待标注[/option][option]需处理[/option][option]待验收[/option][option]已验收[/option][/select]
           [select class="filter-select" id="intakeRole"][option value="all"]全部分组[/option]${roles.map(role=>`[option value="${role}">${role==='meta'?'元数据':role==='trajectory'?'轨迹 / 状态':'视频 / 图像'}[/option]`).join('')}[/select]
         [/div]
@@ -369,7 +377,7 @@
     if(!box){box=document.createElement('div');box.id='serverDirectoryDialog';box.className='search-dialog';document.body.appendChild(box)}
     box.innerHTML=m(`[div class="search-box" style="width:min(680px,calc(100vw - 30px))"][div class="popover-head"][span]服务端目录导入</span][button class="close" id="serverDirectoryClose"][i data-lucide="x"][/i][/button][/div][div style="padding:18px;display:grid;gap:14px"][div class="issue-evidence"][b]HDF5 帧序列按目录聚合[/b][span]每个包含 HDF5 帧文件的子目录视为一个 Episode，源文件保留在原位置，不复制到上传目录。[/span][/div][label]服务端目录路径[/label][input class="input" id="serverRootPath" style="width:100%" placeholder="例如：D:\\datasets\\matching_cable" /][div class="form-row"][div][label]数据包名称[/label][input class="input" id="serverBundleName" style="width:100%" placeholder="留空时使用目录名称" /][/div][div][label]数据类型[/label][select class="select" id="serverDataType" style="width:100%">${DATA_TYPES.map(type=>`[option value="${type}"${type==='遥操'?' selected':''}]${type}[/option]`).join('')}[/select][/div][/div][div class="form-row"][div][label]采集场景[/label][input class="input" id="serverScene" style="width:100%" placeholder="例如：线缆装配" /][/div][div][label]执行方式[/label][input class="input" style="width:100%" value="只登记目录索引，不发起逐文件浏览器上传" disabled /][/div][/div][p id="serverImportStatus" role="status" aria-live="polite" style="margin:0;color:var(--muted)"></p][div class="modal-foot" style="padding:6px 0 0"][button class="btn" id="serverImportCancel"]取消[/button][button class="btn primary" id="serverImportSubmit"][i data-lucide="scan-folder"][/i]扫描并登记[/button][/div][/div]`);lucide.createIcons();
     box.classList.add('show');
-    const importEvidence=box.querySelector('.issue-evidence');importEvidence.querySelector('b').textContent='UMI Session / HDF5 帧序列';importEvidence.querySelector('span').textContent='选择 UMI 时按 session_* 自动聚合并保留源文件；选择遥操时按 HDF5 帧目录聚合。';
+    const importEvidence=box.querySelector('.issue-evidence');importEvidence.querySelector('b').textContent=TELEOP_ONLY?'HDF5 帧序列':'UMI Session / HDF5 帧序列';importEvidence.querySelector('span').textContent=TELEOP_ONLY?'遥操目录按 HDF5 帧文件聚合为 Episode，源文件保留在原位置。':'选择 UMI 时按 session_* 自动聚合并保留源文件；选择遥操时按 HDF5 帧目录聚合。';
     const close=()=>box.classList.remove('show');
     document.getElementById('serverDirectoryClose').onclick=close;document.getElementById('serverImportCancel').onclick=close;
     box.onclick=event=>{if(event.target===box)close()};
@@ -458,9 +466,10 @@
       if(poll&&active)episodePreviewPollTimer=setTimeout(()=>refreshEpisodePreviewStates(true),1500);
     }catch(error){console.warn('[episode-preview-status]',error.message)}
   }
-  function updateEpisodePreviewKpis(){
-    const episodes=getEpisodes(),playable=episodes.filter(item=>item.previewStatus==='ready').length,box=document.getElementById('episodePlayableKpi');if(box)box.textContent=String(playable);
+  function updateEpisodeKpis(){
+    const episodes=getEpisodes(),values={episodeRegisteredKpi:episodes.length,episodePlayableKpi:episodes.filter(item=>item.previewStatus==='ready').length,episodePendingKpi:episodes.filter(item=>['待深检','待复核','待质检'].includes(item.status)).length,episodeBlockedKpi:episodes.filter(item=>item.status!=='已通过').length};Object.entries(values).forEach(([id,value])=>{const box=document.getElementById(id);if(box)box.textContent=String(value)});
   }
+  function updateEpisodePreviewKpis(){updateEpisodeKpis()}
   async function requestEpisodePreview(assetId,openAfter=false){
     const state=episodePreviewStates.get(assetId);
     if(state?.status==='ready'){if(openAfter)openEpisode(`${getAssets().find(asset=>asset.id===assetId)?.bundleId}:EP-${String(episodeIndexForAsset(getAssets().find(asset=>asset.id===assetId))??0).padStart(6,'0')}`);return state.preview}
@@ -501,6 +510,7 @@
   function installNavigation(){
     Object.assign(pageNames,{intake:['数据接入','参考采集数据工作台，管理总文件夹导入、入库审核和数据包分组。'],workflow:['生产批次','导入、检查、问题处理、标注审核、验收和交付集中推进。'],qc:['质量检测中心','选择检测范围与规则模板，执行质检并查看报告与问题明细。'],runs:['运行记录','查看每次质检运行的证据摘要。'],episodes:['Episode 浏览','查看轨迹、对应视频、质检状态和标注。'],annotation:['标注与审核','选择任务或数据集，维护一次统一标准；自动保存、批量送审并集中处理异常。'],jobs:['任务中心','按生产任务和数据包查看上传、清洗、质检、标注、转换进度及后台执行记录。'],exports:['导出与交付','统一转换为 LeRobot v3.0 训练交付，执行官方加载与独立验包，并生成 Manifest、校验证据和标注 JSONL。'],nodes:['采集节点','查看已登记节点的连接状态、容量和版本。'],audit:['审计日志','追踪数据、规则、审核和导出操作。']});
     pageNames.overview=['批次总览','查看批次导入、质检、标注、验收与交付的整体进度。'];
+    if(TELEOP_ONLY)Object.assign(pageNames,{assets:['数据资产','统一管理遥操 HDF5 Episode、原始文件和质量状态。'],tasks:['采集任务','创建并调度遥操数据采集任务。']});
     const make=(page,icon,label)=>{const button=document.createElement('button');button.dataset.page=page;button.title=label;button.setAttribute('aria-label',label);button.innerHTML=m(`[i data-lucide="${icon}"][/i][span]${label}[/span]`);button.onclick=()=>navigate(page,button);return button};
     const primary=document.querySelectorAll('.nav')[0];
     primary.insertBefore(make('intake','folder-input','数据接入'),primary.children[1]);
@@ -606,10 +616,10 @@
   }
   function episodeTemplate(){const episodes=getEpisodes(),playable=episodes.filter(item=>item.previewStatus==='ready').length,pending=episodes.filter(item=>['待深检','待复核','待质检'].includes(item.status)).length,blocked=episodes.filter(item=>item.status!=='已通过').length;return m(`
     [div class="ext-kpis"]
-      [div class="ext-kpi"][span]已登记 Episode[/span][b]${episodes.length}[/b][small]已排除演示资产[/small][/div]
+      [div class="ext-kpi"][span]已登记 Episode[/span][b id="episodeRegisteredKpi"]${episodes.length}[/b][small]已排除演示资产[/small][/div]
       [div class="ext-kpi"][span]可播放预览[/span][b id="episodePlayableKpi"]${playable}[/b][small]四路 HDF5 或原始视频已就绪[/small][/div]
-      [div class="ext-kpi"][span]待人工复核[/span][b]${pending}[/b][small]待深检、待复核或待质检[/small][/div]
-      [div class="ext-kpi"][span]质量门禁拦截[/span][b]${blocked}[/b][small]待补传或存在高优先级问题[/small][/div]
+      [div class="ext-kpi"][span]待人工复核[/span][b id="episodePendingKpi"]${pending}[/b][small]待深检、待复核或待质检[/small][/div]
+      [div class="ext-kpi"][span]质量门禁拦截[/span][b id="episodeBlockedKpi"]${blocked}[/b][small]待补传或存在高优先级问题[/small][/div]
     [/div]
     [div class="ops-note" id="assetPaginationNotice" style="margin:12px 0"]资产分页状态加载中[/div]
     [section class="panel"]
@@ -624,6 +634,7 @@
     [/section]`)}
   function renderEpisodeRows(){
     const body=document.getElementById('episodeRows');if(!body)return;
+    updateEpisodeKpis();
     const query=(document.getElementById('episodeSearch')?.value||'').toLowerCase(),type=document.getElementById('episodeType')?.value||'all',status=document.getElementById('episodeStatus')?.value||'all';
     const rows=getEpisodes().filter(ep=>(type==='all'||ep.type===type)&&(status==='all'||ep.status===status)&&(`${ep.id} ${ep.scene} ${ep.task}`.toLowerCase().includes(query)));
     const activeFilterCount=[Boolean(query),type!=='all',status!=='all'].filter(Boolean).length,notice=document.getElementById('assetPaginationNotice'),clear=document.getElementById('episodeClearFilters');if(notice)notice.innerHTML=`当前已加载 ${getAssets().length}/${assetPageMeta.total} 个资产${assetPageMeta.hasMore?'；更早资产可按需分页加载':'；全部资产已加载'}<span class="pagination-result"> · 当前筛选 ${rows.length} 条 Episode</span>`;if(clear){clear.hidden=!activeFilterCount;const badge=clear.querySelector('.count');if(badge)badge.textContent=String(activeFilterCount)}
@@ -684,11 +695,12 @@
     return m(`[div class="episode-preview-empty"][i data-lucide="${failed?'circle-alert':'images'}"] [/i][b]${failed?'预览生成失败':'尚未生成 Episode 预览'}</b][small]${escapeHtml(failed?state.message:`按需生成${previewLabel} 预览，不影响原始源文件。`)}</small>[button class="btn primary" id="episodePreviewGenerate" type="button"][i data-lucide="${failed?'refresh-cw':'play'}"][/i]${failed?'重新生成':'生成预览'}[/button][/div]`);
   }
   function signalMetric(value,digits=3){return value!=null&&value!==''&&Number.isFinite(Number(value))?Number(value).toFixed(digits):'--'}
+  function signalTimeTick(value,duration){return `${Number(value).toFixed(duration<1?2:1)}s`}
   function drawEpisodeSignalChart(canvas,payload,channel,cursorTime=0,segments=[]){
     if(!canvas||!channel)return;const rect=canvas.getBoundingClientRect(),ratio=Math.min(2,window.devicePixelRatio||1),width=Math.max(280,rect.width),height=Math.max(180,rect.height);canvas.width=Math.round(width*ratio);canvas.height=Math.round(height*ratio);const ctx=canvas.getContext('2d');if(!ctx)return;ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,width,height);
     const left=48,right=width-14,top=18,bottom=height-25,plotWidth=right-left,plotHeight=bottom-top,state=channel.state||[],action=channel.action||[],values=[...state,...action].filter(Number.isFinite),minimum=values.length?Math.min(...values):-1,maximum=values.length?Math.max(...values):1,padding=(maximum-minimum)*.08||1,minValue=minimum-padding,maxValue=maximum+padding,times=payload.times||[],duration=times.length?Number(times[times.length-1]):0,x=index=>left+(times.length<=1?0:index/(times.length-1))*plotWidth,y=value=>bottom-((Number(value)-minValue)/(maxValue-minValue||1))*plotHeight;
     const frameCount=Math.max(1,Number(payload.frameCount||1));segments.slice(0,80).forEach((segment,index)=>{const start=Math.max(0,Math.min(duration,Number(segment.startFrame||0)/frameCount*duration)),end=Math.max(start,Math.min(duration,Number(segment.endFrame||0)/frameCount*duration)),x1=left+start/(duration||1)*plotWidth,x2=left+end/(duration||1)*plotWidth;ctx.fillStyle=index%2?'#2b4b6f22':'#5d4b8f22';ctx.fillRect(x1,top,Math.max(1,x2-x1),plotHeight);if(x2-x1>38){ctx.fillStyle='#91a6c2';ctx.fillText(String(segment.skill||'').slice(0,8),x1+4,top+12)}});
-    ctx.strokeStyle='#25384d';ctx.lineWidth=1;ctx.font='10px Segoe UI';ctx.fillStyle='#8294aa';for(let index=0;index<=4;index++){const py=top+index/4*plotHeight,value=maxValue-(maxValue-minValue)*index/4;ctx.beginPath();ctx.moveTo(left,py);ctx.lineTo(right,py);ctx.stroke();ctx.fillText(signalMetric(value,2),5,py+3)};for(let index=0;index<=4;index++){const px=left+index/4*plotWidth;ctx.beginPath();ctx.moveTo(px,top);ctx.lineTo(px,bottom);ctx.strokeStyle='#182a3d';ctx.stroke();ctx.fillStyle='#8294aa';ctx.fillText(`${(duration*index/4).toFixed(1)}s`,px-12,bottom+17)}
+    ctx.strokeStyle='#25384d';ctx.lineWidth=1;ctx.font='10px Segoe UI';ctx.fillStyle='#8294aa';for(let index=0;index<=4;index++){const py=top+index/4*plotHeight,value=maxValue-(maxValue-minValue)*index/4;ctx.beginPath();ctx.moveTo(left,py);ctx.lineTo(right,py);ctx.stroke();ctx.fillText(signalMetric(value,2),5,py+3)};for(let index=0;index<=4;index++){const px=left+index/4*plotWidth;ctx.beginPath();ctx.moveTo(px,top);ctx.lineTo(px,bottom);ctx.strokeStyle='#182a3d';ctx.stroke();ctx.fillStyle='#8294aa';ctx.fillText(signalTimeTick(duration*index/4,duration),px-12,bottom+17)}
     const drawSeries=(series,color)=>{if(!series.some(Number.isFinite))return;ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=1.8;let active=false;series.forEach((value,index)=>{if(!Number.isFinite(value)){active=false;return}const px=x(index),py=y(value);if(!active){ctx.moveTo(px,py);active=true}else ctx.lineTo(px,py)});ctx.stroke()};drawSeries(state,'#54a0ff');drawSeries(action,'#f2a93b');
     if(Number.isFinite(cursorTime)&&duration>0){const px=left+Math.max(0,Math.min(1,cursorTime/duration))*plotWidth;ctx.strokeStyle='#f8fbff';ctx.globalAlpha=.72;ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(px,top);ctx.lineTo(px,bottom);ctx.stroke();ctx.setLineDash([]);ctx.globalAlpha=1}
   }
@@ -742,8 +754,8 @@
     const assets=getAssets(),trajectory=assets.find(item=>item.id===ep.assetId),videos=episodeVideoSources(trajectory,ep.episodeIndex,assets),video=videos[0],previewState=episodePreviewStates.get(ep.assetId);
     if((isSequenceAsset(trajectory)||isUmiSessionAsset(trajectory))&&!previewState){refreshEpisodePreviewStates(false).then(()=>{if(episodePreviewStates.has(ep.assetId))openEpisode(id)});return}
     const annotations=extRead('embodiedAnnotations',[]),annotation=annotations.find(item=>item.assetId===ep.assetId),issues=extRead('embodiedIssues',[]).filter(item=>item.assetId===ep.assetId&&item.status!=='已关闭'),media=episodePreviewMarkup(ep,trajectory,videos);
-    const dialog=document.getElementById('episodeDialog');dialog.innerHTML=m(`[div class="search-box" style="width:min(1120px,calc(100vw - 30px))"][div class="popover-head"][span]${escapeHtml(ep.id)} · ${escapeHtml(ep.duration)}${videos.length?` · ${videos.length} 路视角`:''}[/span][button class="close" data-close-dialog][i data-lucide="x"][/i][/button][/div][div style="padding:17px;max-height:82vh;overflow:auto"]${media}[div class="detail-grid" style="margin-top:16px"][div class="detail-card"][span]轨迹 / 源目录[/span][b]${escapeHtml(trajectory?.relativePath||trajectory?.sourceDirectory||'--')}[/b][/div][div class="detail-card"][span]预览来源[/span][b]${trajectory?.serverFile?.mode==='external-hdf5-sequence'?'HDF5 四路 RGB':trajectory?.serverFile?.mode==='external-umi-session'?'UMI RGB 原始视频':videos.length?`${videos.length} 路原始视频 · 多视角同步`:'原始视频文件'}[/b][/div][div class="detail-card"][span]帧数 / 时长[/span][b]${escapeHtml(ep.frames)} · ${escapeHtml(ep.duration)}[/b][/div][div class="detail-card"][span]质检状态[/span][b]${escapeHtml(ep.status)}</b>[/div][div class="detail-card"][span]标注状态[/span][b]${escapeHtml(annotation?.status||'未生成')}[/b][/div][div class="detail-card"][span]未关闭问题[/span][b]${issues.length}[/b][/div][/div][/div][div class="modal-foot"][button class="btn" data-episode-export]导出明细[/button]${isSequenceAsset(trajectory)&&previewState?.status==='ready'?'[button class="btn" id="episodePreviewCleanup"]清理预览缓存[/button]':''}[button class="btn primary" data-episode-annotation]前往标注[/button][/div][/div]`);dialog.classList.add('show');lucide.createIcons();
-    dialog.querySelector('[data-close-dialog]').onclick=()=>dialog.classList.remove('show');dialog.querySelector('[data-episode-export]').onclick=()=>downloadJson(`${ep.id.replace(/[^a-z0-9_-]/gi,'_')}.json`,{episode:ep,trajectory:trajectory?.relativePath||null,preview:previewState?.preview||null,videos:videos.map(item=>item.relativePath||item.name),annotation:annotation||null,openIssues:issues});dialog.querySelector('[data-episode-annotation]').onclick=()=>{dialog.classList.remove('show');activeAnnotationId=annotation?.id||'';navigate('annotation',document.querySelector('.nav button[data-page="annotation"]'))};
+    const dialog=document.getElementById('episodeDialog');dialog.innerHTML=m(`[div class="search-box" style="width:min(1120px,calc(100vw - 30px))"][div class="popover-head"][span]${escapeHtml(ep.id)} · ${escapeHtml(ep.duration)}${videos.length?` · ${videos.length} 路视角`:''}[/span][button class="close" data-close-dialog][i data-lucide="x"][/i][/button][/div][div style="padding:17px;max-height:82vh;overflow:auto"]${media}[div class="detail-grid" style="margin-top:16px"][div class="detail-card"][span]轨迹 / 源目录[/span][b]${escapeHtml(trajectory?.relativePath||trajectory?.sourceDirectory||'--')}[/b][/div][div class="detail-card"][span]预览来源[/span][b]${trajectory?.serverFile?.mode==='external-hdf5-sequence'?'HDF5 四路 RGB':trajectory?.serverFile?.mode==='external-umi-session'?'UMI RGB 原始视频':videos.length?`${videos.length} 路原始视频 · 多视角同步`:'原始视频文件'}[/b][/div][div class="detail-card"][span]帧数 / 时长[/span][b]${escapeHtml(ep.frames)} · ${escapeHtml(ep.duration)}[/b][/div][div class="detail-card"][span]质检状态[/span][b]${escapeHtml(ep.status)}[/b][/div][div class="detail-card"][span]标注状态[/span][b]${escapeHtml(annotation?.status||'未生成')}[/b][/div][div class="detail-card"][span]未关闭问题[/span][b]${issues.length}[/b][/div][/div][/div][div class="modal-foot"][button class="btn" data-episode-export]导出明细[/button]${isSequenceAsset(trajectory)&&previewState?.status==='ready'?'[button class="btn" id="episodePreviewCleanup"]清理预览缓存[/button]':''}[button class="btn primary" data-episode-annotation]前往标注[/button][/div][/div]`);dialog.classList.add('show');lucide.createIcons();
+    dialog.querySelector('[data-close-dialog]').onclick=()=>dialog.classList.remove('show');dialog.querySelector('[data-episode-export]').onclick=()=>downloadJson(`${ep.id.replace(/[^a-z0-9_-]/gi,'_')}.json`,{episode:ep,trajectory:trajectory?.relativePath||null,preview:previewState?.preview||null,videos:videos.map(item=>item.relativePath||item.name),annotation:annotation||null,openIssues:issues});dialog.querySelector('[data-episode-annotation]').onclick=()=>{dialog.classList.remove('show');activeAnnotationId=annotation?.id||'';activeAnnotationGroupKey=annotation?.groupKey||annotationGroupKeyForAsset(trajectory);navigate('annotation')};
     dialog.querySelector('#episodePreviewGenerate')?.addEventListener('click',()=>{const button=dialog.querySelector('#episodePreviewGenerate');button.disabled=true;requestEpisodePreview(ep.assetId,true)});
     dialog.querySelector('#episodePreviewCleanup')?.addEventListener('click',async event=>{event.currentTarget.disabled=true;try{const response=await rawFetch(`/api/episodes/${encodeURIComponent(ep.assetId)}/preview`,{method:'DELETE'}),data=await response.json();if(!response.ok)throw new Error(data.error||'清理预览失败');episodePreviewStates.delete(ep.assetId);dialog.classList.remove('show');renderEpisodeRows();showToast('预览缓存已清理')}catch(error){showToast(error.message);event.currentTarget.disabled=false}});
     bindEpisodePreviewControls(dialog,ep);if(isSequenceAsset(trajectory)||isUmiSessionAsset(trajectory))bindEpisodeSignals(dialog,ep,trajectory);
@@ -773,7 +785,7 @@
   function annotationLatestExceptionReview(assetId){return extRead('embodiedExceptionReviews',[]).find(item=>item.assetId===assetId)||null}
   function annotationEpisodeExceptionReasons(episode,group){
     const asset=getAssets().find(item=>item.id===episode.assetId),videos=getAssets().filter(item=>item.bundleId===episode.bundleId&&item.bundleRole==='media'&&item.serverFile&&new RegExp(`episode_0*${episode.episodeIndex}(?:\\D|$)`,'i').test(item.relativePath||item.name)),issues=extRead('embodiedIssues',[]).filter(issue=>issue.assetId===episode.assetId&&issue.status!=='已关闭'),reasons=[];
-    if(!isUmiSessionAsset(asset)&&!videos.length)reasons.push('缺视频');
+    if(!isSequenceAsset(asset)&&!isUmiSessionAsset(asset)&&!videos.length)reasons.push('缺视频');
     if(issues.length)reasons.push(`未关闭问题 ${issues.length}`);
     if(!asset?.lastQcAt)reasons.push('待质检');else if(asset.status!=='已通过')reasons.push('质检未通过');
     if(group?.status==='已驳回')reasons.push('标准已驳回');
@@ -970,6 +982,7 @@
     return `<tr><td>${escapeHtml(job.id)}</td><td><b>${escapeHtml(job.batchName||job.name||'--')}</b><br><small>${escapeHtml(job.name||'')}</small></td><td>${Number(job.episodeCount||0)}</td><td>${Number(job.fileCount||job.assetCount||0)}</td><td>${escapeHtml(job.createdAt?new Date(job.createdAt).toLocaleString('zh-CN',{hour12:false}):'--')}</td><td>${escapeHtml(outputs.length?outputs.map(([format])=>format.toUpperCase()).join(' / '):job.format||'LeRobot v3.0')}<br><small>${lerobotVerified?'官方 LeRobot 0.4.4 加载、帧解码与 DataLoader 冒烟通过':outputs.length?'已独立回读、完整解码视频；非 LeRobot 产物不代表训练框架兼容':'基础交付目录已生成，需转换并独立校验'}</small></td><td><div class="row-actions" style="flex-wrap:wrap">${downloads}<a class="btn" href="/api/exports/${encodeURIComponent(job.id)}/download" download>Manifest</a>${Number(job.annotationCount||0)?` <a class="btn" href="/api/exports/${encodeURIComponent(job.id)}/annotations" download>标注 JSONL</a>`:''}</div></td></tr>`
   }
   function bindExports(){
+    document.querySelectorAll('#moduleContent table').forEach(table=>{if(table.textContent.includes('格式 / 校验'))table.classList.add('delivery-records-table')});
     const packages=packageHealthRows(qualityHealthSnapshot()),selected=packages.find(item=>item.id===activeExportBundleId&&item.status==='已验收'&&item.ready),existing=exportJobForBundle(extRead('embodiedExports',[]),selected?.id),button=document.getElementById('createExport'),batch=document.getElementById('exportBatch');
     if(batch)batch.onchange=()=>{activeExportBundleId=batch.value;moduleTemplates.exports=exportsTemplate();showPage('exports')};
     document.getElementById('pageDesc').textContent='按 V6 流程生成 LeRobot v3.0、MCAP 或 Zarr 交付包，查看官方加载与独立校验证据并下载 ZIP。';
@@ -1050,7 +1063,7 @@
     body.querySelectorAll('[data-task-detail]').forEach(button=>button.onclick=event=>{event.stopPropagation();openTaskDetail(button.dataset.taskDetail)});
     body.querySelectorAll('[data-task-report]').forEach(button=>button.onclick=()=>{window.location.href=`/api/tasks/${encodeURIComponent(button.dataset.taskReport)}/report`});
   }
-  function populateTaskForm(){const type=document.getElementById('taskType')?.value||'UMI',select=document.getElementById('taskNode');if(!select)return;const nodes=extRead('embodiedNodes',[]).filter(node=>node.type===type);select.innerHTML=`<option value="">暂不绑定节点</option>`+nodes.map(node=>`<option value="${escapeHtml(node.id)}">${escapeHtml(node.id)} · ${escapeHtml(node.site)} · ${escapeHtml(node.status)}</option>`).join('');const owner=document.getElementById('taskOwner');if(owner&&!owner.value)owner.value=authUser?.name||''}
+  function populateTaskForm(){const type=document.getElementById('taskType')?.value||DATA_TYPES[0],select=document.getElementById('taskNode');if(!select)return;const nodes=extRead('embodiedNodes',[]).filter(node=>node.type===type);select.innerHTML=`<option value="">暂不绑定节点</option>`+nodes.map(node=>`<option value="${escapeHtml(node.id)}">${escapeHtml(node.id)} · ${escapeHtml(node.site)} · ${escapeHtml(node.status)}</option>`).join('');const owner=document.getElementById('taskOwner');if(owner&&!owner.value)owner.value=authUser?.name||''}
   function bindTasksPage(){renderTaskRows();document.getElementById('taskCreateInline').onclick=()=>{populateTaskForm();document.getElementById('createBtn').click()};lucide.createIcons()}
   function nodesTemplate(){const nodes=extRead('embodiedNodes',[]),onlineNodes=nodes.filter(node=>node.status==='在线'),online=onlineNodes.length,latencies=onlineNodes.map(node=>Number(node.latency)).filter(Number.isFinite),average=latencies.length?Math.round(latencies.reduce((sum,value)=>sum+value,0)/latencies.length):null,highDisk=nodes.filter(node=>Number(node.disk)>=85).length,queued=nodes.reduce((sum,node)=>sum+Number(node.queue||0),0);return m(`
     [div class="ext-kpis"][div class="ext-kpi"][span]在线节点[/span][b]${online} / ${nodes.length}[/b][small]5 分钟心跳窗口[/small][/div][div class="ext-kpi"][span]平均上行延迟[/span][b]${average==null?'--':average+' ms'}[/b][small]仅统计在线节点[/small][/div][div class="ext-kpi"][span]上传队列[/span][b]${queued}[/b][small]节点待上传对象数[/small][/div][div class="ext-kpi"][span]磁盘预警[/span][b]${highDisk}[/b][small]使用率达到 85%</small][/div][/div]
@@ -1080,10 +1093,10 @@
   function openRunDetail(id){const run=extRead('embodiedRuns',[]).find(item=>item.id===id);if(!run)return;const box=document.getElementById('runDetail');box.innerHTML=m(`[div class="search-box" style="width:min(760px,calc(100vw - 30px))"][div class="popover-head"][span]运行详情 · ${escapeHtml(run.id)}[/span][button class="close" id="runDetailClose"][i data-lucide="x"][/i][/button][/div][div style="padding:17px;max-height:74vh;overflow:auto"][div class="detail-grid"][div class="detail-card"][span]类型[/span][b]${escapeHtml(run.kind||'质检')}[/b][/div][div class="detail-card"][span]批次 / 范围[/span][b]${escapeHtml(run.batchId||'--')} · ${escapeHtml(run.scope||'--')}[/b][/div][div class="detail-card"][span]耗时[/span][b]${run.duration??'--'} 秒[/b][/div][div class="detail-card"][span]对象 / 问题[/span][b]${run.summary?.total??0} / ${run.summary?.issueCount??0}[/b][/div][/div][h3 class="section-title"]节点执行轨迹[/h3][div class="run-node-list"]${(run.nodes||[]).map(node=>`[div class="run-node"][span class="run-node-dot ${node.status==='已完成'?'ok':'bad'}"][/span][div][b]${escapeHtml(node.label||node.id)}[/b][small]${escapeHtml(node.status||'未知')} · ${escapeHtml(node.detail||'')}[/small][/div][/div]`).join('')||m('[div class="empty-inline"]没有节点明细[/div]')}[/div][h3 class="section-title"]证据摘要[/h3][div class="run-evidence-list"]${(run.evidence||[]).slice(0,30).map(item=>`[div][b]${escapeHtml(item.name||item.assetId)}[/b][small]质量分 ${item.score??'--'} · ${escapeHtml((item.issues||[]).join('、')||'未发现问题')}[/small][/div]`).join('')||m('[div class="empty-inline"]没有证据摘要[/div]')}[/div][/div][/div]`);box.classList.add('show');document.getElementById('runDetailClose').onclick=()=>box.classList.remove('show');lucide.createIcons()}
   function assetsTemplate(){return m(`
     [div class="ext-kpis"]
-      [div class="ext-kpi"][span]UMI 数据资产[/span][b id="assetKpiUmi"]0[/b][small]按资产条数统计[/small][/div]
-      [div class="ext-kpi"][span]EGO 数据资产[/span][b id="assetKpiEgo"]0[/b][small]按资产条数统计[/small][/div]
       [div class="ext-kpi"][span]遥操数据资产[/span][b id="assetKpiTele"]0[/b][small]按资产条数统计[/small][/div]
+      [div class="ext-kpi"][span]已通过资产[/span][b id="assetKpiPassed"]0[/b][small]当前质量门禁通过[/small][/div]
       [div class="ext-kpi"][span]待质检资产[/span][b id="assetKpiPending"]0[/b][small]尚未执行质量检测[/small][/div]
+      [div class="ext-kpi"][span]问题资产[/span][b id="assetKpiIssue"]0[/b][small]存在未关闭质量问题[/small][/div]
     [/div]
     [div class="ops-note" id="assetPaginationNotice" style="margin:12px 0">资产分页状态加载中</div>
     [section class="panel"]
@@ -1131,8 +1144,9 @@
     if(folderSelect)folderSelect.value=folders.includes(folderFilter)?folderFilter:'all';
     const count=value=>assets.filter(asset=>asset.type===value).length;
     const setText=(id,value)=>{const node=document.getElementById(id);if(node)node.textContent=value};
-    setText('assetKpiUmi',count('UMI'));setText('assetKpiEgo',count('EGO'));setText('assetKpiTele',count('遥操'));
+    setText('assetKpiTele',count('遥操'));setText('assetKpiPassed',assets.filter(asset=>asset.status==='已通过').length);
     setText('assetKpiPending',assets.filter(asset=>['待质检','待深检','待补传'].includes(asset.status)||!asset.lastQcAt).length);
+    const openIssueAssetIds=new Set(extRead('embodiedIssues',[]).filter(issue=>issue.status!=='已关闭').map(issue=>issue.assetId));setText('assetKpiIssue',assets.filter(asset=>openIssueAssetIds.has(asset.id)).length);
     body.querySelectorAll('.ext-asset-row').forEach(row=>{const cell=document.createElement('td'),input=document.createElement('input');input.type='checkbox';input.className='asset-select';input.value=row.dataset.id;input.checked=selectedAssetIds.has(row.dataset.id);input.title='选择资产';input.onclick=event=>event.stopPropagation();input.onchange=()=>{if(input.checked)selectedAssetIds.add(input.value);else selectedAssetIds.delete(input.value);updateAssetBulkControls()};cell.appendChild(input);row.prepend(cell)});
     body.querySelectorAll('.ext-asset-row').forEach(row=>{
       row.onclick=()=>openAssetDrawer(row.dataset.name);
@@ -1308,7 +1322,7 @@
     if(!files.length){showToast('请至少添加一个数据文件或文件夹');return}
     const hdf5Count=files.filter(file=>/\.(?:h5|hdf5)$/i.test(file.name)).length;
     if(hdf5Count>200&&hdf5Count===files.length){showToast(`检测到 ${hdf5Count} 个逐帧 HDF5 文件，请改用“服务端目录导入”，避免创建 ${hdf5Count} 个浏览器上传任务`);return}
-    if(!type){showToast('请选择本批数据的真实类型（UMI、EGO 或遥操）');document.getElementById('importDataType')?.focus();return}
+    if(!type){showToast(`请选择本批数据的真实类型（${DATA_TYPES.join('、')}）`);document.getElementById('importDataType')?.focus();return}
     const missingRoles=presetSpec.required?IMPORT_GROUPS.filter(group=>!roleCounts[group.id]):[];
     if(missingRoles.length){showToast(`${presetSpec.label}缺少：${missingRoles.map(group=>group.label).join('、')}，请为每组至少选择一个文件`);return}
     const folder=analyzeImportFolder(files,state.roles),scene=document.getElementById('importScene').value.trim()||'本地导入',node=document.getElementById('importNode').value,taskId=document.getElementById('importTask').value,task=readStore(storageKey.tasks).find(item=>item.id===taskId),registeredNode=extRead('embodiedNodes',[]).find(item=>item.id===node),model=document.getElementById('importModel').value.trim()||'未关联',template=document.getElementById('importTemplate').value,annotationStatus=document.getElementById('importAnnotation').value,autoQc=document.getElementById('importRunQc').value==='yes',bundleId=state.resumeBundleId||'BND-'+Date.now().toString(36).toUpperCase(),bundleName=document.getElementById('importBundleName').value.trim()||folder.rootName||`${type}-${preset}-${new Date().toISOString().slice(0,10)}`;
@@ -1409,7 +1423,7 @@
         [div class="ext-kpi"][span]未关闭问题[/span][b]${openIssues}[/b][small]当前问题中心实时数量[/small][/div]
       [/div]
       [section class="panel"]
-        [div class="panel-head"][div][div class="panel-title"]发起质量检测[/div][div class="panel-sub"]选择检测范围、规则模板与模型范围后执行，支持 UMI、EGO、遥操三类数据[/div][/div][/div]
+        [div class="panel-head"][div][div class="panel-title"]发起质量检测[/div][div class="panel-sub"]选择检测范围、规则模板与模型范围后执行，支持 ${DATA_TYPES.join('、')} 数据[/div][/div][/div]
         [div class="ext-toolbar"]
           [select class="filter-select" id="qcScope"][option]待质检数据[/option][option]全部数据[/option]${DATA_TYPES.map(type=>`[option]${type} 数据[/option]`).join('')}[option]未关联模型的数据[/option][/select]
           [select class="filter-select" id="qcTemplate"]${QC_TEMPLATES.map(name=>`[option${name==='标准质检'?' selected':''}]${name}[/option]`).join('')}[/select]
@@ -1532,7 +1546,7 @@
         [div style="padding:17px"]
           [div class="field"][label]模型编号[/label][input id="newModelId" placeholder="例如：ACT-HM-040" /][/div]
           [div class="field"][label]策略类型[/label][select id="newModelPolicy"][option]ACT[/option][option]Diffusion Policy[/option][option]SmolVLA[/option][option]GR00T N1[/option][/select][/div]
-          [div class="field"][label]数据类型[/label][select id="newModelType"][option]UMI[/option][option]EGO[/option][option]遥操[/option][/select][/div]
+          [div class="field"][label]数据类型[/label][select id="newModelType"]${DATA_TYPES.map(type=>`[option]${type}[/option]`).join('')}[/select][/div]
           [div class="field"][label]关联数据集[/label][input id="newModelDataset" placeholder="例如：Household-Manipulation v3.2.1" /][/div]
         [/div]
         [div class="modal-foot"][button class="btn" id="modelPickerCancel"]取消[/button][button class="btn primary" id="newModelSave"]保存[/button][/div][/div]`);
@@ -1593,7 +1607,7 @@
       [div class="popover-head"][span]新建可执行质量规则[/span][button class="close" id="qualityRuleClose"][i data-lucide="x"][/i][/button][/div]
       [div style="padding:17px"]
         [div class="field"][label]规则名称[/label][input id="qualityRuleName" placeholder="例如：遥操文件名包含工位编号" /][/div]
-        [div class="form-row"][div class="field"][label]适用数据类型[/label][select id="qualityRuleScope"][option]全部[/option][option]UMI[/option][option]EGO[/option][option]遥操[/option][/select][/div][div class="field"][label]问题等级[/label][select id="qualityRuleSeverity"][option]中[/option][option]高[/option][/select][/div][/div]
+        [div class="form-row"][div class="field"][label]适用数据类型[/label][select id="qualityRuleScope"][option]全部[/option]${DATA_TYPES.map(type=>`[option]${type}[/option]`).join('')}[/select][/div][div class="field"][label]问题等级[/label][select id="qualityRuleSeverity"][option]中[/option][option]高[/option][/select][/div][/div]
         [div class="field"][label]检测方式[/label][select id="qualityRuleCode"][option value="filename_contains"]文件名必须包含[/option][option value="metadata_required"]必填元数据字段[/option][option value="max_file_size_mb"]文件大小上限（MB）[/option][option value="min_file_size_kb"]文件大小下限（KB）[/option][/select][/div]
         [div class="field"][label]条件值[/label][input id="qualityRuleValue" placeholder="关键字、字段名或数值" /][/div]
       [/div]
@@ -1814,7 +1828,7 @@
     const nodeCredentialDialog=document.getElementById('nodeCredentialDialog');document.getElementById('nodeCredentialClose').onclick=()=>nodeCredentialDialog.classList.remove('show');document.getElementById('nodeCredentialCopy').onclick=async()=>{try{await navigator.clipboard.writeText(document.getElementById('nodeCredentialValue').textContent);showToast('节点凭证已复制')}catch{showToast('复制失败，请手动选择凭证')}};
   }
   function renderGlobalSearch(query){const tasks=readStore(storageKey.tasks).map(task=>({title:task.name,sub:`采集任务 · ${task.type}`,page:'tasks',kind:'任务'})),assets=readStore(storageKey.assets).map(asset=>({title:asset.name,sub:`数据资产 · ${asset.type}`,page:'assets',kind:'资产'})),episodes=getEpisodes().map(ep=>({title:ep.id,sub:`${ep.scene} · ${ep.task}`,page:'episodes',kind:'Episode'})),nodes=extRead('embodiedNodes',[]).map(node=>({title:node.id,sub:`${node.site} · ${node.status} · ${node.type}`,page:'nodes',kind:'节点'})),datasets=extRead('embodiedDatasets',[]).map(item=>({title:`${item.name} ${item.version}`,sub:`数据集 · ${item.status}`,page:'datasets',kind:'数据集'})),members=extRead('embodiedMembers',[]).map(item=>({title:item.name,sub:`${item.role} · ${item.domain}`,page:'users',kind:'成员'})),logs=extRead('embodiedAudit').map(log=>({title:log.target,sub:`${log.action} · ${log.user}`,page:'audit',kind:'审计'}));const value=query.trim().toLowerCase(),items=[...assets,...episodes,...tasks,...nodes,...datasets,...members,...logs].filter(item=>!value||`${item.title} ${item.sub}`.toLowerCase().includes(value)).slice(0,12),box=document.getElementById('globalSearchResults');box.innerHTML=items.length?items.map(item=>m(`[button class="search-result" data-search-page="${item.page}"][span][b]${escapeHtml(item.title)}[/b][small]${escapeHtml(item.sub)}[/small][/span][span class="search-kind"]${item.kind}[/span][/button]`)).join(''):m('[div class="empty-inline"]没有匹配结果[/div]');box.querySelectorAll('[data-search-page]').forEach(button=>button.onclick=()=>{const nav=document.querySelector(`.nav button[data-page="${button.dataset.searchPage}"]`);document.getElementById('globalSearchDialog').classList.remove('show');navigate(button.dataset.searchPage,nav)})}
-  ensureData();ensureAssets();installNavigation();installOverlays();
+  ensureData();ensureAssets();installNavigation();installOverlays();applyTeleopProfile();
   document.querySelectorAll('[data-process-entry]').forEach(button=>button.onclick=()=>{const page=button.dataset.processEntry,navigation=document.querySelector(`.nav button[data-page="${page}"]`);navigate(page,navigation)});
   document.getElementById('processWorkflowLink')?.addEventListener('click',()=>navigate('workflow',document.querySelector('.nav button[data-page="workflow"]')));
   document.getElementById('allIssues').onclick=()=>navigate('issues',document.querySelector('.nav button[data-page="issues"]'));
@@ -1846,6 +1860,7 @@
     if(key==='quality')moduleTemplates.quality=qualityRulesTemplate();
     priorShowPage(key);
     bindExtensionPage(key);
+    applyTeleopProfile();
   };
   handleImport=function(files){openImportWizard(files)};
   renderImportedAssets=function(){if(document.getElementById('assetRows'))renderAssetRows()};

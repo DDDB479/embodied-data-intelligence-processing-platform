@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $work = Join-Path $root "work"
-$healthUrl = "http://127.0.0.1:4173/health"
+$healthUrl = "http://127.0.0.1:4174/health"
 
 function Write-Step([string]$message) {
   Write-Host "`n==> $message" -ForegroundColor Cyan
@@ -97,7 +97,7 @@ try {
 
   if (-not $NoRestart) {
     Write-Step "Restarting the platform"
-    $listeners = @(Get-NetTCPConnection -LocalPort 4173 -State Listen -ErrorAction SilentlyContinue)
+    $listeners = @(Get-NetTCPConnection -LocalPort 4174 -State Listen -ErrorAction SilentlyContinue)
     foreach ($listener in $listeners) {
       $process = Get-CimInstance Win32_Process -Filter "ProcessId = $($listener.OwningProcess)" -ErrorAction SilentlyContinue
       if ($process -and $process.CommandLine -like "*$root\serve.js*") {
@@ -110,7 +110,7 @@ try {
     for ($attempt = 0; $attempt -lt 45; $attempt++) {
       try {
         $response = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 $healthUrl
-        if ($response.StatusCode -eq 200 -and $response.Content -match "embodied-data-quality") { $healthy = $true; break }
+        if ($response.StatusCode -eq 200 -and $response.Content -match "embodied-teleoperation") { $healthy = $true; break }
       } catch {}
       if ($attempt -eq 8 -or $attempt -eq 20) {
         $launcher = Join-Path $root "platform-launcher.cjs"
@@ -124,7 +124,7 @@ try {
     }
     if (-not $healthy) { Fail "Source update completed, but the platform did not become healthy. Check work\service.err.log." }
     $health = Invoke-RestMethod -TimeoutSec 5 $healthUrl
-    Write-Host "Platform ready: version $($health.version) at http://localhost:4173/" -ForegroundColor Green
+    Write-Host "Platform ready: version $($health.version) at http://localhost:4174/" -ForegroundColor Green
   }
 } finally {
   Pop-Location

@@ -27,7 +27,7 @@
     @media(max-width:760px){.topbar{height:60px}.page-head h1{font-size:21px}.page-head p{line-height:1.65}.kpi{min-height:104px}.panel-head{align-items:flex-start;gap:10px}.panel-head>.row-actions,.panel-head>button:last-child{flex:none}.actions .btn{min-height:34px}.table-scroll{-webkit-overflow-scrolling:touch}.drawer-panel{width:100%}.modal-card{margin-top:3vh;max-height:94vh;overflow:auto}.modal-foot{position:sticky;bottom:0;background:#fff;z-index:2}}
     @media(max-width:520px){.content{padding:14px 10px 26px}.topbar{padding:0 10px}.top-actions{gap:1px}.icon-btn{width:31px}.user{padding-left:7px}.kpis{grid-template-columns:1fr}.page-head{margin-bottom:15px}.actions{gap:6px}.actions .btn{flex:1 1 auto;justify-content:center}.table-toolbar .filter-select{flex:1 1 calc(50% - 6px);min-width:0}.toast{left:12px;right:12px;bottom:12px;text-align:center}.modal-card{width:calc(100% - 16px);margin-top:10px;max-height:calc(100vh - 20px)}.drawer-body{padding:15px}.detail-grid{grid-template-columns:1fr}}
   </style>
-  <link rel="stylesheet" href="assets/extensions.css?v=20261203-v42" />
+  <link rel="stylesheet" href="assets/extensions.css?v=20261209-v43" />
 </head>
 <body>
   <div class="app">
@@ -48,7 +48,7 @@
     <main class="main">
       <header class="topbar"><div class="crumb"><span>工作台</span><span>/</span><strong id="crumbCurrent">质量总览</strong></div><div class="top-actions"><button class="icon-btn" id="globalSearch" title="搜索"><i data-lucide="search"></i></button><button class="icon-btn" id="noticeBtn" title="通知"><i data-lucide="bell"></i><em class="notif-dot"></em></button><div class="user"><div class="avatar">林</div><div><b>林晓雯</b><small>数据治理负责人</small></div><i data-lucide="chevron-down" style="width:14px;color:#94a0b3"></i></div></div></header>
       <section class="content">
-        <div class="page-head"><div><h1 id="pageTitle">质量总览</h1><p id="pageDesc">查看 UMI、EGO、遥操资产的质检证据、问题与批次进度。</p></div><div class="actions"><select class="select" id="rangeSelect"><option>近 7 天</option><option>近 30 天</option><option>本季度</option></select><button class="btn" id="refreshBtn"><i data-lucide="refresh-cw"></i>刷新数据</button><button class="btn primary" id="createBtn"><i data-lucide="plus"></i>新建采集任务</button></div></div>
+        <div class="page-head"><div><h1 id="pageTitle">质量总览</h1><p id="pageDesc">查看遥操资产的质检证据、问题与批次进度。</p></div><div class="actions"><select class="select" id="rangeSelect"><option>近 7 天</option><option>近 30 天</option><option>本季度</option></select><button class="btn" id="refreshBtn"><i data-lucide="refresh-cw"></i>刷新数据</button><button class="btn primary" id="createBtn"><i data-lucide="plus"></i>新建采集任务</button></div></div>
         <div id="overviewContent"><div class="kpis"><div class="kpi"><div class="kpi-top">质检通过资产平均分<div class="kpi-icon blue"><i data-lucide="gauge"></i></div></div><div class="kpi-value" id="overviewQualityScore">--</div><div class="kpi-foot"><span>基于有原始证据的资产</span></div></div><div class="kpi"><div class="kpi-top">已通过资产<div class="kpi-icon green"><i data-lucide="database"></i></div></div><div class="kpi-value" id="overviewPassedAssets">0</div><div class="kpi-foot"><span>达到当前质量门禁</span></div></div><div class="kpi"><div class="kpi-top">证据质检通过率<div class="kpi-icon amber"><i data-lucide="radio-tower"></i></div></div><div class="kpi-value" id="overviewPassRate">--</div><div class="kpi-foot"><span>按已执行资产统计</span></div></div><div class="kpi"><div class="kpi-top">未关闭质量问题<div class="kpi-icon red"><i data-lucide="octagon-alert"></i></div></div><div class="kpi-value" id="overviewIssueCount">0</div><div class="kpi-foot"><span>需要处理或复核</span></div></div></div>
           <section class="panel process-entry-panel"><div class="panel-head"><div><div class="panel-title">核心工作入口</div><div class="panel-sub">只保留四个主流程入口；质检、问题处理、转换和验收在生产批次内完成</div></div></div><div class="process-entry-grid process-entry-grid-four">
           <button class="process-entry" data-process-entry="intake" type="button"><span class="process-number">01</span><span class="process-entry-copy"><b>数据接入</b><small>导入总文件夹，确认文件分组和入库状态</small><a>进入接入 →</a></span></button>
@@ -169,6 +169,6 @@
     };
   </script>
       <script src="assets/import-detection.js?v=20261113-v1"></script>
-      <script src="assets/extensions.js?v=20261203-v78"></script>
+      <script src="assets/extensions.js?v=20261209-v80"></script>
 </body>
 </html>
