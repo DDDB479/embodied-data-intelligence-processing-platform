@@ -15,6 +15,7 @@ import time
 import zipfile
 
 from official_lerobot import json_safe, verify_v30
+from privacy_desense import apply_privacy_masks, load_masks, resolve_frame_boxes
 
 
 os.environ.setdefault('HF_HUB_OFFLINE', '1')
@@ -167,7 +168,7 @@ def verify_numeric_consistency(output: Path, expectations: dict[tuple[int, int],
     return {'checked': True, 'frameCount': len(expectations), 'fields': list(UMI_NUMERIC_FIELDS), 'mismatches': 0}
 
 
-def build_dataset(manifest: dict, output: Path, encoding: dict | None = None):
+def build_dataset(manifest: dict, output: Path, encoding: dict | None = None, privacy_masks: dict | None = None):
     import av
     import numpy as np
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -198,6 +199,7 @@ def build_dataset(manifest: dict, output: Path, encoding: dict | None = None):
     )
     total_frames = sum(len(read_csv(episode['required']['rgbTimestamps'])) for episode in episodes)
     completed = 0
+    masked_frame_views = 0
     episode_records, annotation_lines, source_records, camera_records, numeric_expectations = [], [], [], [], {}
     for output_index, episode in enumerate(episodes):
         instruction = str(episode.get('instruction') or '').strip()
@@ -215,6 +217,10 @@ def build_dataset(manifest: dict, output: Path, encoding: dict | None = None):
                 if frame_index >= len(rgb_time):
                     raise ValueError(f'Episode {episode.get("episodeIndex")} video has more frames than RGB timestamps')
                 image = decoded.to_ndarray(format='rgb24')
+                boxes, style = resolve_frame_boxes(privacy_masks, int(episode.get('episodeIndex', output_index)), CAMERA_KEY, frame_index)
+                if boxes:
+                    image = apply_privacy_masks(image, boxes, style)
+                    masked_frame_views += 1
                 timestamp_ms = np.asarray([(rgb_time[frame_index] - rgb_time[0]) / 1e6], dtype=np.float32)
                 dataset.add_frame({
                     'task': instruction,
@@ -247,6 +253,7 @@ def build_dataset(manifest: dict, output: Path, encoding: dict | None = None):
     return {
         'episodes': len(episode_records), 'frames': completed, 'fps': fps_value, 'cameras': [CAMERA_KEY],
         'annotations': annotation_lines, 'sourceNumericConsistency': numeric_consistency,
+        'privacyDesensing': {'applied': bool(privacy_masks and privacy_masks.get('applyMask')), 'maskedFrameViews': masked_frame_views, 'mode': privacy_masks.get('mode') if privacy_masks else None, 'style': privacy_masks.get('style') if privacy_masks else None},
         'encoding': {'imageWriterThreads': image_writer_threads, 'batchEncodingSize': batch_encoding_size, 'parallelEncoding': parallel_encoding},
     }
 
@@ -260,12 +267,13 @@ def write_inventory(root: Path):
     (root / 'delivery-inventory.json').write_text(json.dumps({'version': 1, 'files': files}, indent=2), encoding='utf-8')
 
 
-def convert(manifest_path: Path, output: Path, archive: Path, report_path: Path, encoding: dict | None = None):
+def convert(manifest_path: Path, output: Path, archive: Path, report_path: Path, encoding: dict | None = None, privacy_masks_path: Path | None = None):
     started = time.perf_counter()
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
     if archive.exists():
         raise FileExistsError(f'Delivery archive already exists: {archive}')
-    summary = build_dataset(manifest, output, encoding)
+    privacy_masks = load_masks(privacy_masks_path) if privacy_masks_path else None
+    summary = build_dataset(manifest, output, encoding, privacy_masks)
     print('PROGRESS ' + json.dumps({'completed': summary['frames'], 'total': summary['frames'], 'stage': 'verify'}), file=sys.stderr, flush=True)
     verification = verify_v30(output)
     verification.update({'source_format': 'umi-session-v1', 'source_manifest': str(manifest_path), 'target_format_version': 'v3.0'})
@@ -311,10 +319,12 @@ def main():
     parser.add_argument('--image-writer-threads', type=int, default=2)
     parser.add_argument('--batch-encoding-size', type=int, default=8)
     parser.add_argument('--parallel-encoding', action='store_true')
+    parser.add_argument('--privacy-masks', type=Path, default=None)
     args = parser.parse_args()
     try:
         encoding = {'imageWriterThreads': args.image_writer_threads, 'batchEncodingSize': args.batch_encoding_size, 'parallelEncoding': args.parallel_encoding}
-        print(json.dumps(convert(args.manifest.resolve(), args.output.resolve(), args.archive.resolve(), args.report.resolve(), encoding), ensure_ascii=True))
+        masks_path = args.privacy_masks.resolve() if args.privacy_masks else None
+        print(json.dumps(convert(args.manifest.resolve(), args.output.resolve(), args.archive.resolve(), args.report.resolve(), encoding, masks_path), ensure_ascii=True))
         return 0
     except Exception as error:
         result = {'ok': False, 'error': str(error), 'type': type(error).__name__}

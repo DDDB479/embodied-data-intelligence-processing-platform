@@ -6,7 +6,7 @@
 
 - 产品线：`teleoperation`
 - 独立端口：`4174`
-- 当前版本：`3.7.0-teleop.4`
+- 当前版本：`3.7.0-teleop.5`
 - Git 分支：`teleop-platform`
 - 生产目录：`D:\具身数据处理平台`
 - 源平台：`D:\数据管理`，不得修改或用于验证本分支改动
@@ -180,7 +180,7 @@ git pull
 
 `3.7.0-teleop.3` 已移除每帧 `read_bytes()` 和 `BytesIO` 完整内存副本，改为流式 SHA 后直接打开源文件；交付目录清单、官方 LeRobot 指纹和独立验包指纹也已改为最多 4 路并行哈希。
 
-`3.7.0-teleop.4` 进一步增加：
+`3.7.0-teleop.4` 进一步增加，`v3.7.0-teleop.5` 继续加入机器人 Profile 与增强质检：
 
 1. 优先使用任务 A 的已校验缓存和缓存清单。
 2. `LEROBOT_IMAGE_WRITER_THREADS` 默认 2。

@@ -14,13 +14,15 @@ import time
 import zipfile
 
 from official_lerobot import json_safe, verify_v30
+from privacy_desense import apply_privacy_masks, load_masks, resolve_frame_boxes
+from robot_profiles import camera_keys, camera_feature_key, resolve_robot_profile
 
 
 os.environ.setdefault('HF_HUB_OFFLINE', '1')
 os.environ.setdefault('HF_DATASETS_OFFLINE', '1')
 os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')
 
-CAMERAS = [f'observation.images.camera_{index}' for index in range(4)]
+DEFAULT_CAMERA_KEYS = [f'camera_{index}' for index in range(4)]
 DEPTH_CAMERAS = ['camera_1', 'camera_2']
 STATE_FIELD = 'puppet/joint_position'
 ACTION_FIELD = 'master/joint_position'
@@ -83,32 +85,50 @@ def image_buffer(dataset):
     return dataset[0]
 
 
-def feature_definitions(shapes):
+def feature_definitions(shapes, profile):
+    joint_names = list(profile['jointNames'])
+    state_width = len(joint_names)
     features = {
-        'observation.state': {'dtype': 'float32', 'shape': (16,), 'names': [f'puppet_joint_{index}' for index in range(16)]},
-        'action': {'dtype': 'float32', 'shape': (16,), 'names': [f'master_joint_{index}' for index in range(16)]},
+        'observation.state': {'dtype': 'float32', 'shape': (state_width,), 'names': joint_names},
+        'action': {'dtype': 'float32', 'shape': (state_width,), 'names': joint_names},
         'observation.eef': {'dtype': 'float32', 'shape': (28,), 'names': [f'puppet_eef_{index}' for index in range(28)]},
         'master.eef': {'dtype': 'float32', 'shape': (28,), 'names': [f'master_eef_{index}' for index in range(28)]},
         'observation.joint_effort': {'dtype': 'float32', 'shape': (16,), 'names': [f'joint_effort_{index}' for index in range(16)]},
         'observation.force_torque': {'dtype': 'float32', 'shape': (12,), 'names': [f'force_torque_{index}' for index in range(12)]},
         'source.timestamp_ms': {'dtype': 'float32', 'shape': (1,), 'names': None},
     }
-    for key, shape in shapes.items():
+    for camera_key, shape in shapes.items():
+        key = camera_feature_key(camera_key, profile)
         features[key] = {'dtype': 'video', 'shape': shape, 'names': ['height', 'width', 'channels']}
     return features
 
 
-def inspect_first_frame(path: Path):
+def inspect_first_frame(path: Path, selected_cameras):
     import h5py
     shapes = {}
     with h5py.File(path, 'r') as handle:
-        for index, key in enumerate(CAMERAS):
-            raw = image_buffer(handle[f'observations/rgb_images/camera_{index}'])
+        for key in selected_cameras:
+            if f'observations/rgb_images/{key}' not in handle:
+                raise ValueError(f'{path.name} 缺少相机 /observations/rgb_images/{key}')
+            raw = image_buffer(handle[f'observations/rgb_images/{key}'])
             image = decode_rgb(raw, key)
             shapes[key] = tuple(int(value) for value in image.shape)
         if 'timestamps' not in handle:
             raise ValueError(f'{path.name} 缺少 /timestamps')
     return shapes
+
+
+def inspect_joint_width(path: Path):
+    import h5py
+    import numpy as np
+    with h5py.File(path, 'r') as handle:
+        if STATE_FIELD not in handle or ACTION_FIELD not in handle:
+            raise ValueError(f'{path.name} 缺少 state/action 关节字段')
+        state = np.asarray(handle[STATE_FIELD][()], dtype=np.float32).reshape(-1)
+        action = np.asarray(handle[ACTION_FIELD][()], dtype=np.float32).reshape(-1)
+    if state.size != action.size:
+        raise ValueError(f'{path.name} 的 state/action 关节维度不一致')
+    return int(state.size)
 
 
 def infer_fps(episodes):
@@ -182,7 +202,7 @@ def verify_numeric_consistency(output: Path, expectations: list[dict]) -> dict:
     return {'checked': True, 'frameCount': len(expected), 'fields': list(NUMERIC_SOURCE_FIELDS), 'mismatches': 0}
 
 
-def build_dataset(manifest: dict, output: Path, encoding: dict | None = None):
+def build_dataset(manifest: dict, output: Path, encoding: dict | None = None, privacy_masks: dict | None = None):
     import h5py
     import numpy as np
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -196,7 +216,13 @@ def build_dataset(manifest: dict, output: Path, encoding: dict | None = None):
         if not episode.get('files'):
             raise ValueError(f"Episode {episode.get('episodeIndex')} 没有 HDF5 帧")
     fps, step_ms = infer_fps(episodes)
-    shapes = inspect_first_frame(Path(episodes[0]['files'][0]['path']))
+    first_path = Path(episodes[0]['files'][0]['path'])
+    joint_width = inspect_joint_width(first_path)
+    profile = resolve_robot_profile(manifest.get('robotProfile'), joint_width)
+    if not profile:
+        raise ValueError(f'无法识别关节维度为 {joint_width} 的机器人 Profile；请在质量门禁中指定 robotProfile')
+    selected_cameras = camera_keys(profile, DEFAULT_CAMERA_KEYS)
+    shapes = inspect_first_frame(first_path, selected_cameras)
     if output.exists():
         if not output.is_dir() or any(output.iterdir()):
             raise FileExistsError(f'输出目录已有内容：{output}')
@@ -208,11 +234,12 @@ def build_dataset(manifest: dict, output: Path, encoding: dict | None = None):
     parallel_encoding = bool(encoding.get('parallelEncoding', False))
     dataset = LeRobotDataset.create(
         repo_id=manifest.get('repoId') or 'local/hdf5-sequence', root=output, fps=fps,
-        features=feature_definitions(shapes), robot_type='dual_arm_teleoperation',
+        features=feature_definitions(shapes, profile), robot_type=profile['name'],
         video_backend='pyav', vcodec='h264', image_writer_processes=0,
         image_writer_threads=image_writer_threads, batch_encoding_size=batch_encoding_size, streaming_encoding=True,
     )
     episode_records, annotation_lines, source_records, numeric_expectations = [], [], [], []
+    masked_frame_views = 0
     total_frames = sum(len(episode['files']) for episode in episodes)
     completed_frames = 0
     for output_index, episode in enumerate(episodes):
@@ -233,21 +260,29 @@ def build_dataset(manifest: dict, output: Path, encoding: dict | None = None):
                 if previous_ms is not None and source_ms <= previous_ms:
                     raise ValueError(f'{file_path.name} 时间戳未严格递增')
                 previous_ms = source_ms
+                state_width = len(profile['jointNames'])
                 numeric_values = {
                     'task': instruction,
-                    'observation.state': read_numeric(handle, STATE_FIELD, 16),
-                    'action': read_numeric(handle, ACTION_FIELD, 16),
+                    'observation.state': read_numeric(handle, STATE_FIELD, state_width),
+                    'action': read_numeric(handle, ACTION_FIELD, state_width),
                     'observation.eef': read_numeric(handle, 'puppet/eef', 28),
                     'master.eef': read_numeric(handle, 'master/eef', 28),
-                    'observation.joint_effort': read_numeric(handle, 'puppet/joint_effort', 16),
+                    'observation.joint_effort': read_numeric(handle, 'puppet/joint_effort', state_width),
                     'observation.force_torque': read_numeric(handle, 'puppet/6f', 12),
                     'source.timestamp_ms': np.asarray([source_ms], dtype=np.float32),
                 }
                 numeric_expectations.append({ 'episode_index': output_index, 'frame_index': frame_index, 'values': {key: value for key, value in numeric_values.items() if key != 'task'} })
                 frame = numeric_values
-                for camera_index, camera_key in enumerate(CAMERAS):
-                    raw = image_buffer(handle[f'observations/rgb_images/camera_{camera_index}'])
-                    frame[camera_key] = decode_rgb(raw, camera_key, shapes[camera_key])
+                for camera_key in selected_cameras:
+                    feature_key = camera_feature_key(camera_key, profile)
+                    privacy_key = f'observation.images.{camera_key}'
+                    raw = image_buffer(handle[f'observations/rgb_images/{camera_key}'])
+                    rgb_array = decode_rgb(raw, camera_key, shapes[camera_key])
+                    boxes, style = resolve_frame_boxes(privacy_masks, int(episode['episodeIndex']), privacy_key, frame_index)
+                    if boxes:
+                        rgb_array = apply_privacy_masks(rgb_array, boxes, style)
+                        masked_frame_views += 1
+                    frame[feature_key] = rgb_array
                 for depth_key in DEPTH_CAMERAS:
                     field = f'observations/depth_images/{depth_key}'
                     if field not in handle:
@@ -271,7 +306,10 @@ def build_dataset(manifest: dict, output: Path, encoding: dict | None = None):
     (output / 'hdf5-source-index.json').write_text(json.dumps({'schemaVersion': 1, 'fps': fps, 'timestampStepMs': step_ms, 'episodes': episode_records, 'sourceFiles': source_records}, ensure_ascii=False, indent=2), encoding='utf-8')
     return {
         'episodes': len(episode_records), 'frames': sum(item['length'] for item in episode_records), 'fps': fps,
-        'cameras': CAMERAS, 'annotations': annotation_lines, 'sourceNumericConsistency': numeric_consistency,
+        'cameras': [camera_feature_key(camera_key, profile) for camera_key in selected_cameras],
+        'cameraRoles': profile.get('cameraRoles'), 'robotProfile': profile.get('name'),
+        'annotations': annotation_lines, 'sourceNumericConsistency': numeric_consistency,
+        'privacyDesensing': {'applied': bool(privacy_masks and privacy_masks.get('applyMask')), 'maskedFrameViews': masked_frame_views, 'mode': privacy_masks.get('mode') if privacy_masks else None, 'style': privacy_masks.get('style') if privacy_masks else None},
         'encoding': {'imageWriterThreads': image_writer_threads, 'batchEncodingSize': batch_encoding_size, 'parallelEncoding': parallel_encoding},
     }
 
@@ -285,12 +323,13 @@ def write_inventory(root: Path):
     (root / 'delivery-inventory.json').write_text(json.dumps({'version': 1, 'files': files}, indent=2), encoding='utf-8')
 
 
-def convert(manifest_path: Path, output: Path, archive: Path, report_path: Path, encoding: dict | None = None):
+def convert(manifest_path: Path, output: Path, archive: Path, report_path: Path, encoding: dict | None = None, privacy_masks_path: Path | None = None):
     started = time.perf_counter()
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
     if archive.exists():
         raise FileExistsError(f'交付 ZIP 已存在：{archive}')
-    summary = build_dataset(manifest, output, encoding)
+    privacy_masks = load_masks(privacy_masks_path) if privacy_masks_path else None
+    summary = build_dataset(manifest, output, encoding, privacy_masks)
     print('PROGRESS ' + json.dumps({'completed': summary['frames'], 'total': summary['frames'], 'stage': 'verify'}), file=sys.stderr, flush=True)
     verification = verify_v30(output)
     verification.update({'source_format': 'hdf5-frame-sequence', 'source_manifest': str(manifest_path), 'target_format_version': 'v3.0'})
@@ -336,10 +375,12 @@ def main():
     parser.add_argument('--image-writer-threads', type=int, default=2)
     parser.add_argument('--batch-encoding-size', type=int, default=8)
     parser.add_argument('--parallel-encoding', action='store_true')
+    parser.add_argument('--privacy-masks', type=Path, default=None)
     args = parser.parse_args()
     try:
         encoding = {'imageWriterThreads': args.image_writer_threads, 'batchEncodingSize': args.batch_encoding_size, 'parallelEncoding': args.parallel_encoding}
-        print(json.dumps(convert(args.manifest.resolve(), args.output.resolve(), args.archive.resolve(), args.report.resolve(), encoding), ensure_ascii=True))
+        masks_path = args.privacy_masks.resolve() if args.privacy_masks else None
+        print(json.dumps(convert(args.manifest.resolve(), args.output.resolve(), args.archive.resolve(), args.report.resolve(), encoding, masks_path), ensure_ascii=True))
         return 0
     except Exception as error:
         result = {'ok': False, 'error': str(error), 'type': type(error).__name__}

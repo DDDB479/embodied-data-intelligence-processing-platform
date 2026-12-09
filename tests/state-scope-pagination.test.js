@@ -29,6 +29,10 @@ test('state filters cross-domain annotation history and supports asset paginatio
     for (let attempt = 0; attempt < 60; attempt++) { try { if ((await request(port, 'GET', '/api/auth/status')).status === 200) break; } catch {} await new Promise(resolve => setTimeout(resolve, 100)); }
     const setup = await request(port, 'POST', '/api/auth/setup', { name: 'Owner', email: 'owner@example.invalid', password: 'OwnerPass12345' });
     const cookie = setup.headers['set-cookie'][0].split(';')[0];
+    const settingsUpdate = await request(port, 'POST', '/api/settings', { settings: { hdf5: { robotProfile: 'r1pro', overexposureRatioMax: 0.35, blurVarianceMin: 12, jointVelocityMax: 40, jointAccelerationMax: 500, maxActionStateMae: 0.2, requireJointMetadata: true, requireCalibration: true } }, user: 'Owner' }, cookie);
+    assert.equal(settingsUpdate.status, 200, JSON.stringify(settingsUpdate.body));
+    assert.equal(settingsUpdate.body.settings.hdf5.robotProfile, 'r1pro');
+    assert.equal(settingsUpdate.body.settings.hdf5.requireCalibration, true);
     const umiAsset = await request(port, 'POST', '/api/assets', { id: 'UMI-META', name: 'annotations.jsonl', type: 'UMI', bundleId: 'B-UMI', bundleName: 'UMI bundle', bundleRole: 'meta', relativePath: 'umi/meta/annotations.jsonl' }, cookie);
     assert.equal(umiAsset.status, 201, JSON.stringify(umiAsset.body));
     const teleAsset = await request(port, 'POST', '/api/assets', { id: 'TELE-META', name: 'annotations.jsonl', type: '遥操', bundleId: 'B-TELE', bundleName: 'Tele bundle', bundleRole: 'meta', relativePath: 'tele/meta/annotations.jsonl' }, cookie);

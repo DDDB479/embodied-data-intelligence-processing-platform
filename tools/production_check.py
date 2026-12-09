@@ -4,11 +4,15 @@ import hashlib
 import io
 import json
 import math
+import os
+import re
 import sqlite3
 import statistics
 import sys
 from pathlib import Path
+import numpy as np
 from lerobot_schema_check import check_file
+from robot_profiles import ROBOT_PROFILES, camera_keys, normalize_robot_name, resolve_robot_profile
 
 
 HDF5_PROFILE = 'teleop-hdf5-v1'
@@ -16,6 +20,7 @@ HDF5_REQUIRED = ['timestamps', 'master/joint_position', 'master/eef', 'puppet/jo
 HDF5_OPTIONAL = ['puppet/6f']
 HDF5_RGB = ['camera_0', 'camera_1', 'camera_2', 'camera_3']
 HDF5_DEPTH = ['camera_1', 'camera_2']
+CACHE_SCHEMA_VERSION = 2
 
 
 class EvidenceCache:
@@ -54,8 +59,13 @@ def sample_indexes(total, maximum):
 
 
 def cache_signature(options, inspect_images):
-    keys = ('minWidth', 'minHeight', 'blackMeanMax', 'blackRatioMax', 'freezeDifferenceMax', 'freezeRatioMax', 'maxImagesPerDataset', 'depthZeroRatioMax')
-    value = {'inspectImages': bool(inspect_images), **{key: options.get(key) for key in keys}}
+    keys = (
+        'minWidth', 'minHeight', 'blackMeanMax', 'blackRatioMax', 'freezeDifferenceMax', 'freezeRatioMax',
+        'maxImagesPerDataset', 'depthZeroRatioMax', 'overexposureRatioMax', 'blurVarianceMin',
+        'robotProfile', 'expectedJointCount', 'jointVelocityMax', 'jointAccelerationMax', 'maxActionStateMae',
+        'requireJointMetadata', 'requireCalibration',
+    )
+    value = {'cacheSchema': CACHE_SCHEMA_VERSION, 'inspectImages': bool(inspect_images), **{key: options.get(key) for key in keys}}
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
@@ -65,6 +75,64 @@ def member_metadata_matches(member):
         return int(stat.st_size) == int(member['size']) and math.trunc(stat.st_mtime_ns / 1_000_000) == int(member['mtimeMs'])
     except (KeyError, TypeError, ValueError, OSError):
         return False
+
+
+def plain_value(value):
+    if isinstance(value, bytes):
+        return value.decode('utf-8', errors='replace')
+    if hasattr(value, 'tolist'):
+        return value.tolist()
+    return value
+
+
+def first_attribute(target, names):
+    for name in names:
+        if target is not None and name in target.attrs:
+            return plain_value(target.attrs[name])
+    return None
+
+
+def hdf5_profile_metadata(hdf, values, options):
+    configured = options.get('robotProfile') or os.environ.get('TELEOP_ROBOT_PROFILE') or ''
+    detected = configured or first_attribute(hdf, ['robot_name', 'robot_type', 'embodiment', 'robot/model'])
+    joint = values.get('master/joint_position')
+    joint_count = int(np.asarray(joint).size) if joint is not None else None
+    profile = resolve_robot_profile(detected or 'marvin', joint_count)
+    name = profile.get('name') if profile else normalize_robot_name(detected) or 'unknown'
+    master_target = hdf.get('master/joint_position')
+    names = first_attribute(master_target, ['names', 'joint_names', 'motor_names'])
+    if isinstance(names, str):
+        try:
+            names = json.loads(names) if names.strip().startswith('[') else [item.strip() for item in names.split(',') if item.strip()]
+        except Exception:
+            names = [item.strip() for item in names.split(',') if item.strip()]
+    if not isinstance(names, (list, tuple)) or not names:
+        names = profile.get('jointNames') if profile else [f'joint_{index}' for index in range(joint_count or 0)]
+    if joint_count is None:
+        joint_count = len(names)
+    unit = first_attribute(master_target, ['unit', 'units', 'joint_unit']) or first_attribute(hdf, ['joint_unit', 'joint_units', 'unit'])
+    if unit is not None:
+        unit = str(plain_value(unit)).lower()
+    lower = first_attribute(master_target, ['lower', 'lower_limits', 'min'])
+    upper = first_attribute(master_target, ['upper', 'upper_limits', 'max'])
+    calibration_keys = [key for key in hdf.attrs.keys() if re.search(r'calib|intrinsic|extrinsic|transform|tf_tree', str(key), re.I)]
+    calibration_group = 'calibration' in hdf or 'sensors/calibration' in hdf
+    camera_roles = options.get('cameraRoles') or (profile.get('cameraRoles') if profile else None)
+    return {
+        'name': name,
+        'label': profile.get('label') if profile else name,
+        'known': bool(profile),
+        'jointCount': joint_count,
+        'jointNames': list(names),
+        'expectedJointCount': len(profile['jointNames']) if profile else None,
+        'unit': unit,
+        'lower': lower,
+        'upper': upper,
+        'cameraKeys': camera_keys(profile) if profile else None,
+        'cameraRoles': camera_roles,
+        'hasCalibration': bool(calibration_keys or calibration_group),
+        'calibrationKeys': calibration_keys,
+    }
 
 
 def check_video(path, options):
@@ -112,6 +180,7 @@ def hdf5_issue(code, message, severity='高', field=None, actual=None, expected=
 
 def decode_hdf5_image(value):
     import av
+    import cv2
     import numpy as np
     array = np.asarray(value)
     if array.dtype == object:
@@ -125,6 +194,7 @@ def decode_hdf5_image(value):
         stream = container.streams.video[0]
         frame = next(container.decode(stream))
         gray = frame.to_ndarray(format='gray')
+        blur_variance = float(cv2.Laplacian(gray, cv2.CV_64F).var()) if gray.size else 0.0
         return {
             'codec': stream.codec_context.name,
             'pixFmt': stream.codec_context.pix_fmt,
@@ -134,6 +204,8 @@ def decode_hdf5_image(value):
             'std': float(np.std(gray)),
             'zeroRatio': float(np.mean(gray == 0)),
             'nearBlackRatio': float(np.mean(gray < 8)),
+            'overexposedRatio': float(np.mean(gray >= 250)),
+            'blurVariance': blur_variance,
         }
 
 
@@ -155,6 +227,8 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
     skipped = 0
     dimensions = {}
     zero_ratios = []
+    overexposed_ratios = []
+    blur_variances = []
     min_width = int(options.get('minWidth', 640))
     min_height = int(options.get('minHeight', 480))
     black_max = float(options.get('blackMeanMax', 8))
@@ -191,6 +265,15 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
                     if stats['zeroRatio'] > depth_max:
                         message = f'{kind}/{name} 第 {index} 帧零值比例过高'
                         issues.append(hdf5_issue('depth_invalid_ratio', message, '中', f'{group_name}/{name}', stats['zeroRatio'], f'<= {depth_max}'))
+                if kind == 'rgb':
+                    overexposed_ratios.append(stats['overexposedRatio'])
+                    blur_variances.append(stats['blurVariance'])
+                    overexposure_max = float(options.get('overexposureRatioMax', 0.5))
+                    if stats['overexposedRatio'] > overexposure_max:
+                        issues.append(hdf5_issue('overexposed_image', f'{kind}/{name} 第 {index} 帧过曝比例过高', '中', f'{group_name}/{name}', stats['overexposedRatio'], f'<= {overexposure_max}'))
+                    blur_min = options.get('blurVarianceMin')
+                    if blur_min is not None and stats['blurVariance'] < float(blur_min):
+                        issues.append(hdf5_issue('blurred_image', f'{kind}/{name} 第 {index} 帧清晰度不足', '中', f'{group_name}/{name}', stats['blurVariance'], f'>= {float(blur_min)}'))
             except Exception as error:
                 failures += 1
                 issues.append(hdf5_issue('image_decode', f'{kind}/{name} 第 {index} 帧无法解码：{error}', field=f'{group_name}/{name}'))
@@ -200,6 +283,12 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
     metrics[f'{kind}Dimensions'] = dimensions
     if zero_ratios:
         metrics['depthZeroRatioMax'] = max(zero_ratios)
+    if overexposed_ratios:
+        metrics['rgbOverexposureRatioMax'] = max(overexposed_ratios)
+        metrics['rgbOverexposureRatioMean'] = sum(overexposed_ratios) / len(overexposed_ratios)
+    if blur_variances:
+        metrics['rgbBlurVarianceMin'] = min(blur_variances)
+        metrics['rgbBlurVarianceMean'] = sum(blur_variances) / len(blur_variances)
 
 
 def check_hdf5(path, options, expected_sha256=None):
@@ -248,6 +337,40 @@ def check_hdf5(path, options, expected_sha256=None):
                     metrics['constantDatasets'].append(name)
             except Exception as error:
                 issues.append(hdf5_issue('dataset_read', f'{name} 读取失败：{error}', field=name))
+        profile = hdf5_profile_metadata(hdf, values, options)
+        master_joint = values.get('master/joint_position')
+        puppet_joint = values.get('puppet/joint_position')
+        observed_joint_count = int(np.asarray(master_joint).size) if master_joint is not None else None
+        expected_joint_count = options.get('expectedJointCount') or profile.get('expectedJointCount')
+        if expected_joint_count and observed_joint_count and int(expected_joint_count) != observed_joint_count:
+            issues.append(hdf5_issue('joint_dimension_profile', f'关节数量 {observed_joint_count} 与机器人 Profile {profile.get("name")} 期望 {expected_joint_count} 不一致', field='master/joint_position', actual=observed_joint_count, expected=int(expected_joint_count)))
+        if observed_joint_count and len(profile.get('jointNames') or []) != observed_joint_count:
+            issues.append(hdf5_issue('joint_name_count', '关节名称数量与关节向量维度不一致', field='master/joint_position', actual=len(profile.get('jointNames') or []), expected=observed_joint_count))
+        if not profile.get('unit'):
+            limitations.append('缺少关节单位元数据（rad/deg 或 m/mm），物理限位和速度阈值只能记录，不能最终判定')
+            if options.get('requireJointMetadata'):
+                issues.append(hdf5_issue('joint_unit_missing', '机器人 Profile 要求关节单位，但源 HDF5 未声明', '高', field='master/joint_position'))
+        if not profile.get('hasCalibration'):
+            limitations.append('缺少 Base/Tool/Camera 标定或 TF 元数据，跨传感器空间一致性不能最终判定')
+            if options.get('requireCalibration'):
+                issues.append(hdf5_issue('calibration_missing', '机器人 Profile 要求标定信息，但源 HDF5 未提供', '高', field='calibration'))
+        lower = np.asarray(profile.get('lower'), dtype=np.float64).reshape(-1) if profile.get('lower') is not None else None
+        upper = np.asarray(profile.get('upper'), dtype=np.float64).reshape(-1) if profile.get('upper') is not None else None
+        if lower is not None and upper is not None and master_joint is not None:
+            collection = np.asarray(master_joint, dtype=np.float64).reshape(-1)
+            if lower.size == collection.size and upper.size == collection.size:
+                below = np.flatnonzero(collection < lower)
+                above = np.flatnonzero(collection > upper)
+                if below.size or above.size:
+                    issues.append(hdf5_issue('joint_limit', '关节位置超出源数据声明的物理限位', field='master/joint_position', actual={'below': below.tolist()[:16], 'above': above.tolist()[:16]}, expected='lower <= position <= upper'))
+            else:
+                issues.append(hdf5_issue('joint_limit_dimension', '关节限位维度与关节向量不一致', field='master/joint_position', actual=[int(lower.size), int(upper.size)], expected=collection.size))
+        if master_joint is not None and puppet_joint is not None:
+            master_flat = np.asarray(master_joint, dtype=np.float32).reshape(-1)
+            puppet_flat = np.asarray(puppet_joint, dtype=np.float32).reshape(-1)
+            if master_flat.size == puppet_flat.size:
+                metrics['actionStateAbsMean'] = float(np.mean(np.abs(master_flat - puppet_flat)))
+                metrics['actionStateAbsMax'] = float(np.max(np.abs(master_flat - puppet_flat)))
         if 'master/joint_position' in values and 'puppet/joint_position' in values:
             master = values['master/joint_position']
             puppet = values['puppet/joint_position']
@@ -276,7 +399,8 @@ def check_hdf5(path, options, expected_sha256=None):
             names = ', '.join(blocking_constant)
             message = f'检测到恒定数据集：{names}，需确认是否为未使用通道'
             issues.append(hdf5_issue('constant_dataset', message, '中', field=blocking_constant))
-        check_hdf5_images(hdf, 'observations/rgb_images', HDF5_RGB, 'rgb', options, issues, metrics)
+        rgb_cameras = profile.get('cameraKeys') or HDF5_RGB
+        check_hdf5_images(hdf, 'observations/rgb_images', rgb_cameras, 'rgb', options, issues, metrics)
         check_hdf5_images(hdf, 'observations/depth_images', HDF5_DEPTH, 'depth', options, issues, metrics)
         if hash_issue:
             issues.append(hash_issue)
@@ -291,9 +415,74 @@ def check_hdf5(path, options, expected_sha256=None):
             'limitations': limitations,
             'metrics': metrics,
             'datasets': datasets,
+            'robotProfile': profile,
             'timestamps': timestamps,
+            'jointPositions': {
+                'action': np.asarray(master_joint, dtype=np.float32).reshape(-1).tolist() if master_joint is not None else None,
+                'state': np.asarray(puppet_joint, dtype=np.float32).reshape(-1).tolist() if puppet_joint is not None else None,
+            },
             'sourceSha256': source_sha256,
         }
+
+
+def sequence_joint_dynamics(reports, timestamps, options, issues, metrics, limitations):
+    actions = [report.get('jointPositions', {}).get('action') for report in reports]
+    states = [report.get('jointPositions', {}).get('state') for report in reports]
+    if not actions or any(value is None for value in actions) or any(value is None for value in states):
+        limitations.append('部分帧缺少主从关节向量，未执行跨帧速度、加速度和动作跟随检查')
+        return {'available': False}
+    if len(timestamps) != len(actions):
+        limitations.append('时间戳数量与关节向量数量不一致，未执行跨帧动力学检查')
+        return {'available': False}
+    action = np.asarray(actions, dtype=np.float32)
+    state = np.asarray(states, dtype=np.float32)
+    if action.ndim != 2 or state.shape != action.shape or not action.shape[1]:
+        limitations.append('主从关节向量维度不一致，未执行跨帧动力学检查')
+        return {'available': False}
+    error = np.abs(action - state)
+    summary = {
+        'available': True,
+        'jointCount': int(action.shape[1]),
+        'actionStateMae': float(np.mean(error)),
+        'actionStateP95': float(np.percentile(error, 95)),
+        'actionStateMax': float(np.max(error)),
+        'velocityMax': None,
+        'accelerationMax': None,
+        'velocityOutliers': 0,
+        'accelerationOutliers': 0,
+    }
+    action_mae_max = options.get('maxActionStateMae')
+    if action_mae_max is not None and summary['actionStateMae'] > float(action_mae_max):
+        issues.append(hdf5_issue('action_state_tracking', '主从动作跟随误差超过阈值', '中', field='master/puppet/joint_position', actual=summary['actionStateMae'], expected=f'<= {float(action_mae_max)}'))
+    times = np.asarray(timestamps, dtype=np.float64) / 1000.0
+    if action.shape[0] >= 2:
+        delta_t = np.diff(times)
+        valid = delta_t > 0
+        if np.any(valid):
+            velocities = np.diff(action, axis=0)[valid] / delta_t[valid, None]
+            velocity_abs = np.abs(velocities)
+            summary['velocityMax'] = float(np.max(velocity_abs))
+            summary['velocityP95'] = float(np.percentile(velocity_abs, 95))
+            velocity_limit = options.get('jointVelocityMax')
+            if velocity_limit is not None:
+                summary['velocityOutliers'] = int(np.count_nonzero(velocity_abs > float(velocity_limit)))
+                if summary['velocityOutliers']:
+                    issues.append(hdf5_issue('joint_velocity_spike', f'关节速度超过阈值 {summary["velocityOutliers"]} 个采样', '中', field='master/joint_position', actual=summary['velocityMax'], expected=f'<= {float(velocity_limit)}'))
+            if action.shape[0] >= 3:
+                accel_t = delta_t[1:][valid[1:]]
+                accel = np.diff(velocities, axis=0)
+                if accel_t.size == accel.shape[0]:
+                    accel = accel / accel_t[:, None]
+                    accel_abs = np.abs(accel)
+                    summary['accelerationMax'] = float(np.max(accel_abs))
+                    summary['accelerationP95'] = float(np.percentile(accel_abs, 95))
+                    accel_limit = options.get('jointAccelerationMax')
+                    if accel_limit is not None:
+                        summary['accelerationOutliers'] = int(np.count_nonzero(accel_abs > float(accel_limit)))
+                        if summary['accelerationOutliers']:
+                            issues.append(hdf5_issue('joint_acceleration_spike', f'关节加速度超过阈值 {summary["accelerationOutliers"]} 个采样', '中', field='master/joint_position', actual=summary['accelerationMax'], expected=f'<= {float(accel_limit)}'))
+    metrics.update({key: value for key, value in summary.items() if key not in ('available', 'jointCount')})
+    return summary
 
 
 def check_hdf5_sequence(members, options, asset_id=None, cache=None):
@@ -336,6 +525,11 @@ def check_hdf5_sequence(members, options, asset_id=None, cache=None):
         metrics['nonFiniteValues'] += int(report.get('metrics', {}).get('nonFiniteValues', 0))
         for key in ('rgbDecodedImages', 'rgbDecodeFailures', 'depthDecodedImages', 'depthDecodeFailures', 'rgbSkippedImages', 'depthSkippedImages'):
             metrics[key] += int(report.get('metrics', {}).get(key, 0))
+        report_metrics = report.get('metrics', {})
+        if report_metrics.get('rgbOverexposureRatioMax') is not None:
+            metrics['rgbOverexposureRatioMax'] = max(float(metrics.get('rgbOverexposureRatioMax', 0)), float(report_metrics['rgbOverexposureRatioMax']))
+        if report_metrics.get('rgbBlurVarianceMin') is not None:
+            metrics['rgbBlurVarianceMin'] = min(float(metrics.get('rgbBlurVarianceMin', float('inf'))), float(report_metrics['rgbBlurVarianceMin']))
         metrics['constantDatasets'] = sorted(set(metrics['constantDatasets'] + report.get('metrics', {}).get('constantDatasets', [])))
         metrics['optionalConstantDatasets'] = sorted(set(metrics['optionalConstantDatasets'] + report.get('metrics', {}).get('optionalConstantDatasets', [])))
         datasets.update(report.get('datasets') or {})
@@ -346,6 +540,33 @@ def check_hdf5_sequence(members, options, asset_id=None, cache=None):
             issues.append({**issue, 'file': member.get('relativePath')})
         if (member_index + 1) % 25 == 0 or member_index + 1 == len(members):
             print('PROGRESS ' + json.dumps({'assetId': asset_id, 'completed': member_index + 1, 'total': len(members)}), file=sys.stderr, flush=True)
+
+    profiles = [report.get('robotProfile') for report in reports if report.get('robotProfile')]
+    profile_summary = {}
+    if profiles:
+        first_profile = profiles[0]
+        signatures = {(profile.get('name'), profile.get('jointCount'), profile.get('unit')) for profile in profiles}
+        if len(signatures) > 1:
+            issues.append(hdf5_issue('profile_inconsistent', '同一 Episode 内机器人 Profile、关节数或单位声明不一致', '高', field='robotProfile', actual=sorted([list(item) for item in signatures], key=str), expected='所有帧保持一致'))
+        expected_cameras = first_profile.get('cameraKeys')
+        actual_cameras = sorted((reports[0].get('metrics', {}).get('rgbDimensions') or {}).keys())
+        if expected_cameras and actual_cameras and set(expected_cameras) != set(actual_cameras):
+            issues.append(hdf5_issue('camera_profile_mismatch', 'RGB 相机集合与机器人 Profile 不一致', '中', field='observations/rgb_images', actual=actual_cameras, expected=expected_cameras))
+        dimensions = {}
+        for report in reports:
+            for camera, shape in (report.get('metrics', {}).get('rgbDimensions') or {}).items():
+                dimensions.setdefault(camera, set()).add(tuple(shape))
+        inconsistent_cameras = {camera: [list(shape) for shape in sorted(shapes)] for camera, shapes in dimensions.items() if len(shapes) > 1}
+        if inconsistent_cameras:
+            issues.append(hdf5_issue('camera_shape_variance', '同一 Episode 内相机分辨率发生变化', '中', field='observations/rgb_images', actual=inconsistent_cameras, expected='每路相机尺寸固定'))
+        profile_summary = {
+            'name': first_profile.get('name'), 'label': first_profile.get('label'), 'known': first_profile.get('known'),
+            'jointCount': first_profile.get('jointCount'), 'jointNames': first_profile.get('jointNames'),
+            'unitDeclared': bool(first_profile.get('unit')), 'calibrationDeclared': bool(first_profile.get('hasCalibration')),
+            'metadataComplete': bool(first_profile.get('unit') and first_profile.get('hasCalibration')),
+            'cameraDimensions': {camera: [list(shape) for shape in sorted(shapes)] for camera, shapes in dimensions.items()},
+        }
+    dynamics = sequence_joint_dynamics(reports, timestamps, options, issues, metrics, limitations)
 
     unique_issues = []
     seen = set()
@@ -395,6 +616,7 @@ def check_hdf5_sequence(members, options, asset_id=None, cache=None):
         'status': status, 'profile': 'matching_cable_frames_v1',
         'issues': unique_issues, 'limitations': sorted(set(limitations)), 'metrics': metrics,
         'datasets': datasets, 'timestamps': timestamps, 'sequence': sequence,
+        'robotProfileSummary': profile_summary, 'jointDynamics': dynamics,
         'imageSampling': {'mode': visual_mode, 'selectedFiles': len(image_indexes), 'totalFiles': len(members)},
         'failedFiles': failed_files[:100], 'failedFileCount': len(failed_files),
     }

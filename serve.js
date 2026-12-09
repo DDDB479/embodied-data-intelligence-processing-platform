@@ -161,6 +161,7 @@ const { PlatformStore } = require(path.join(root, 'tools', 'platform-store.cjs')
 const { TaskQueue } = require(path.join(root, 'tools', 'task-queue.cjs'));
 const backupTools = require(path.join(root, 'tools', 'storage-backup.cjs'));
 const { ResumableUploads } = require(path.join(root, 'tools', 'resumable-upload.cjs'));
+const p1 = require(path.join(root, 'tools', 'p1-compliance.cjs'));
 let platformStore, taskQueue, resumableUploads, workLockOwned = false;
 function getStore() {
   if (!platformStore) platformStore = new PlatformStore(workDir, { state: defaultState, auth: () => ({ sessionSecret: crypto.randomBytes(32).toString('base64url'), users: [], nodeCredentials: [] }) });
@@ -177,6 +178,8 @@ const backupDir = path.join(workDir, "backups");
 const exportDir = path.join(workDir, "exports");
 const deliveryDir = path.join(workDir, "deliveries");
 const previewDir = path.join(workDir, "previews");
+const privacyDir = path.join(workDir, "privacy");
+const disposalDir = path.join(workDir, "disposal-certificates");
 const sourceCacheDir = process.env.SOURCE_CACHE_DIR ? path.resolve(process.env.SOURCE_CACHE_DIR) : path.join(workDir, "source-cache");
 const sourceCacheMaxBytes = Math.max(0, Number(process.env.SOURCE_CACHE_MAX_GB || 30)) * 1024 ** 3;
 const sourceCacheCopyConcurrency = Math.max(1, Math.min(8, Number(process.env.SOURCE_CACHE_COPY_CONCURRENCY || 2)));
@@ -205,7 +208,7 @@ const V6_WORKFLOW_GROUPS = [
   ] },
   { id: "normalize", name: "融合与预处理", nodes: [
     { id: "data_merging", name: "数据融合与同步", mode: "algorithm", available: false, action: "workflow" },
-    { id: "desensing", name: "视频脱敏", mode: "algorithm", available: false, action: "workflow" },
+    { id: "desensing", name: "视频脱敏", mode: "algorithm", available: true, action: "workflow", note: "CPU 轻量人脸检测与固定 ROI 不可逆脱敏掩码" },
     { id: "video_preprocess", name: "去畸变算法", mode: "algorithm", available: false, action: "workflow" },
     { id: "pose_point_cloud", name: "位姿对齐与点云", mode: "algorithm", available: false, action: "workflow" },
   ] },
@@ -214,7 +217,7 @@ const V6_WORKFLOW_GROUPS = [
     { id: "agent_check", name: "Agent 质检", mode: "algorithm", available: false, action: "qc" },
     { id: "create_inspect_nodes", name: "创建抽检节点", mode: "system", available: true, action: "issues" },
     { id: "human_case_inspect", name: "人工质检", mode: "human", available: true, action: "issues" },
-    { id: "human_case_sample", name: "人工抽检", mode: "human", available: false, action: "issues" },
+    { id: "human_case_sample", name: "人工抽检", mode: "human", available: true, action: "annotation", note: "按比例分层抽检与双人一致率 / Cohen's Kappa 复核" },
   ] },
   { id: "pose", name: "位姿准备与标注", nodes: [
     { id: "hand_pose_prelabel", name: "手势位姿预标", mode: "algorithm", available: false, action: "workflow" },
@@ -257,7 +260,7 @@ const ENGINE_OPERATORS = [
 ];
 const DEEP_FORMATS = ["HDF5", "H5", "HDF5_SEQUENCE", "MCAP", "PARQUET", "ZIP", "LEROBOT"];
 const VIDEO_FORMATS = ["MP4", "MOV", "WEBM", "AVI"];
-const SERVICE_VERSION = "3.7.0-teleop.4";
+const SERVICE_VERSION = "3.7.0-teleop.5";
 const OFFICIAL_LEROBOT_VERSION = "0.4.4";
 const TRAINING_DELIVERY_FORMAT = "LeRobot v3.0";
 const LEROBOT_ENCODING_ARGS = [
@@ -481,9 +484,11 @@ async function createHdf5SequenceDelivery(state, jobId, bundleId, assetList, pro
     episodes.push({ episodeIndex: episodeIndexForAsset(asset), relativePath: asset.relativePath, instruction, files: sequence.members.map(member => ({ path: member.absolutePath, relativePath: member.relativePath, sha256: member.sha256 })) });
   }
   episodes.sort((left, right) => left.episodeIndex - right.episodeIndex);
-  fs.writeFileSync(requestPath, JSON.stringify({ repoId: `local/${String(bundleId).toLowerCase()}`, sourceProfile: 'hdf5-frame-sequence', episodes }, null, 2), 'utf8');
+  fs.writeFileSync(requestPath, JSON.stringify({ repoId: `local/${String(bundleId).toLowerCase()}`, sourceProfile: 'hdf5-frame-sequence', robotProfile: state.settings.hdf5?.robotProfile || process.env.TELEOP_ROBOT_PROFILE || 'marvin', episodes }, null, 2), 'utf8');
+  const activePrivacy = activePrivacyReportForBundle(state, bundleId, assetList);
+  const privacyArgs = activePrivacy?.maskApplied && activePrivacy.masksFile && fs.existsSync(activePrivacy.masksFile) ? ['--privacy-masks', activePrivacy.masksFile] : [];
   try {
-    const { stdout } = await runCommandWithProgress(official.python, ['-X', 'utf8', path.join(root, 'tools', 'hdf5_sequence_convert.py'), '--manifest', requestPath, '--output', output, '--archive', archive, '--report', reportPath, ...LEROBOT_ENCODING_ARGS], {
+    const { stdout } = await runCommandWithProgress(official.python, ['-X', 'utf8', path.join(root, 'tools', 'hdf5_sequence_convert.py'), '--manifest', requestPath, '--output', output, '--archive', archive, '--report', reportPath, ...LEROBOT_ENCODING_ARGS, ...privacyArgs], {
       timeout: 21600000, maxBuffer: 32 * 1024 * 1024,
       onProgress: item => progress({ completed: Number(item.completed || 0), total: Number(item.total || 0), message: item.stage === 'verify' ? '正在执行官方 LeRobot 加载与 DataLoader 验证' : item.stage === 'package' ? '正在生成清单与交付 ZIP' : `正在编码 HDF5 帧 ${item.completed || 0}/${item.total || 0}` }),
     });
@@ -523,8 +528,10 @@ async function createUmiSessionDelivery(state, jobId, bundleId, assetList, progr
     };
   }).sort((left, right) => left.episodeIndex - right.episodeIndex);
   fs.writeFileSync(requestPath, JSON.stringify({ repoId: `local/${String(bundleId).toLowerCase()}`, sourceProfile: 'umi-session-v1', episodes }, null, 2), 'utf8');
+  const activePrivacy = activePrivacyReportForBundle(state, bundleId, assetList);
+  const privacyArgs = activePrivacy?.maskApplied && activePrivacy.masksFile && fs.existsSync(activePrivacy.masksFile) ? ['--privacy-masks', activePrivacy.masksFile] : [];
   try {
-    const { stdout } = await runCommandWithProgress(official.python, ['-X', 'utf8', path.join(root, 'tools', 'umi_convert.py'), '--manifest', requestPath, '--output', output, '--archive', archive, '--report', reportPath, ...LEROBOT_ENCODING_ARGS], {
+    const { stdout } = await runCommandWithProgress(official.python, ['-X', 'utf8', path.join(root, 'tools', 'umi_convert.py'), '--manifest', requestPath, '--output', output, '--archive', archive, '--report', reportPath, ...LEROBOT_ENCODING_ARGS, ...privacyArgs], {
       timeout: 21600000, maxBuffer: 32 * 1024 * 1024,
       onProgress: item => progress({ completed: Number(item.completed || 0), total: Number(item.total || 0), message: item.stage === 'verify' ? 'Running official LeRobot load and DataLoader verification' : item.stage === 'package' ? 'Packaging delivery inventory and ZIP' : `Encoding UMI frames ${item.completed || 0}/${item.total || 0}` }),
     });
@@ -547,7 +554,9 @@ function deliverySourceFingerprint(state, job) {
   const ids = new Set(job.assetIds || []);
   const assets = state.assets.filter(asset => ids.has(asset.id)).sort((left, right) => left.id.localeCompare(right.id));
   const annotations = state.annotations.filter(item => ids.has(item.assetId)).map(item => [item.assetId, item.instruction, item.status, item.autoImported === true, item.importEvidence?.files || []]).sort((left, right) => String(left[0]).localeCompare(String(right[0])));
-  return crypto.createHash("sha256").update(JSON.stringify({ assets: assets.map(asset => [asset.id, asset.serverFile?.sha256, annotationInstructionForAsset(state, asset), annotationStandardFor(state, annotationGroupKeyForAsset(asset))]), annotations })).digest("hex");
+  const activePrivacy = job.batchId ? activePrivacyReportForBundle(state, job.batchId, assets) : null;
+  const privacyToken = activePrivacy?.maskApplied ? `${activePrivacy.maskSha256 || ''}:${activePrivacy.mode || ''}:${activePrivacy.style || ''}` : null;
+  return crypto.createHash("sha256").update(JSON.stringify({ assets: assets.map(asset => [asset.id, asset.serverFile?.sha256, annotationInstructionForAsset(state, asset), annotationStandardFor(state, annotationGroupKeyForAsset(asset))]), annotations, privacyToken })).digest("hex");
 }
 
 function materializeLeRobotAssets(assetList, destination) {
@@ -711,9 +720,9 @@ function defaultRules() {
   ];
 }
 function defaultSettings() {
-  return { thresholds: { "快速质检": 85, "标准质检": 90, "全量质检": 93, "仅同步检测": 90 }, video: { minWidth: 640, minHeight: 480, blackMeanMax: 8, blackRatioMax: 0.95, freezeDifferenceMax: 0.15, freezeRatioMax: 0.98, durationToleranceSeconds: 0.1 }, hdf5: { gapAbsoluteMs: 100, gapFactor: 2.5, cadenceToleranceMs: 10, maxImagesPerDataset: 200, depthZeroRatioMax: 0.8 }, umi: { minCameraFps: 35, maxCameraFps: 45, minViveHz: 80, maxViveHz: 150, maxViveGapMs: 70, minClampHz: 50, maxClampHz: 70, maxClampGapMs: 50, maxStartOffsetMs: 100, maxEndOffsetMs: 100, minQuaternionNorm: 0.98, maxQuaternionNorm: 1.02, minClampValue: 0, maxClampValue: 100 }, issueWeights: { high: 35, medium: 8 } };
+  return { thresholds: { "快速质检": 85, "标准质检": 90, "全量质检": 93, "仅同步检测": 90 }, video: { minWidth: 640, minHeight: 480, blackMeanMax: 8, blackRatioMax: 0.95, freezeDifferenceMax: 0.15, freezeRatioMax: 0.98, durationToleranceSeconds: 0.1 }, hdf5: { gapAbsoluteMs: 100, gapFactor: 2.5, cadenceToleranceMs: 10, maxImagesPerDataset: 200, depthZeroRatioMax: 0.8, robotProfile: process.env.TELEOP_ROBOT_PROFILE || "marvin", overexposureRatioMax: 0.5, blurVarianceMin: null, jointVelocityMax: null, jointAccelerationMax: null, maxActionStateMae: null, requireJointMetadata: false, requireCalibration: false }, umi: { minCameraFps: 35, maxCameraFps: 45, minViveHz: 80, maxViveHz: 150, maxViveGapMs: 70, minClampHz: 50, maxClampHz: 70, maxClampGapMs: 50, maxStartOffsetMs: 100, maxEndOffsetMs: 100, minQuaternionNorm: 0.98, maxQuaternionNorm: 1.02, minClampValue: 0, maxClampValue: 100 }, issueWeights: { high: 35, medium: 8 }, compliance: { requireComplianceGate: false, requirePrivacyScan: false, requireSamplingGate: false, samplingRatio: 0.2, samplingPassThreshold: 0.95 } };
 }
-function defaultState() { return { assets: [], tasks: [], qcBatches: [], runs: [], audit: [], episodeTags: {}, issues: [], issueHistorySummary: { archivedCount: 0, lastCompactedAt: null }, annotations: [], annotationStandards: {}, annotationImports: [], exceptionReviews: [], exports: [], datasets: [], trainingJobs: [], feedbackSamples: [], nodes: [], members: [], bundles: [], notificationsReadAt: null, rules: defaultRules(), settings: defaultSettings() }; }
+function defaultState() { return { assets: [], tasks: [], qcBatches: [], runs: [], audit: [], episodeTags: {}, issues: [], issueHistorySummary: { archivedCount: 0, lastCompactedAt: null }, annotations: [], annotationStandards: {}, annotationImports: [], exceptionReviews: [], privacyReports: [], samplingReviews: [], disposalRequests: [], exports: [], datasets: [], trainingJobs: [], feedbackSamples: [], nodes: [], members: [], bundles: [], notificationsReadAt: null, rules: defaultRules(), settings: defaultSettings() }; }
 function compactStateCollections(state) {
   let changed = false;
   const issues = Array.isArray(state.issues) ? state.issues : [], closed = issues.filter(item => item.status === "已关闭"), open = issues.filter(item => item.status !== "已关闭"), keepClosed = 1000;
@@ -742,6 +751,9 @@ function ensureStorage() {
   fs.mkdirSync(exportDir, { recursive: true });
   fs.mkdirSync(deliveryDir, { recursive: true });
   fs.mkdirSync(previewDir, { recursive: true });
+  fs.mkdirSync(privacyDir, { recursive: true });
+  fs.mkdirSync(disposalDir, { recursive: true });
+  fs.mkdirSync(path.join(workDir, "audit"), { recursive: true });
   const store = getStore();
   if (!workLockOwned) {
     store.db.exec('CREATE TABLE IF NOT EXISTS service_owner (id INTEGER PRIMARY KEY, pid INTEGER NOT NULL); BEGIN IMMEDIATE');
@@ -823,7 +835,7 @@ function writeAuth(next) {
 }
 function writeAccounts(auth, state) { compactStateCollections(state); getStore().writeMany([['auth', auth], ['state', state]]); healthStateSummary = summarizeStateForHealth(state); }
 
-const JOB_ROUTES = { quality: '/api/qc/run', deep: '/api/assets/lerobot-deep-check', preview: '/api/episodes/preview', recheck: '/api/issues/recheck', convert: '/api/exports/convert', delivery: '/api/exports', backup: '/api/backup', verify: '/api/exports/verify', provenance: '/api/provenance/umi-upgrade' };
+const JOB_ROUTES = { quality: '/api/qc/run', deep: '/api/assets/lerobot-deep-check', preview: '/api/episodes/preview', recheck: '/api/issues/recheck', convert: '/api/exports/convert', delivery: '/api/exports', backup: '/api/backup', verify: '/api/exports/verify', provenance: '/api/provenance/umi-upgrade', desensing: '/api/privacy/desense' };
 function publicJob(job) {
   const { key, sessionVersion, ...visible } = job;
   return visible;
@@ -977,7 +989,11 @@ function permissionFor(req, pathname) {
   if (req.method === "PUT" && /^\/api\/assets\/[^/]+\/content$/.test(pathname)) return ["资产上传", "资产管理"];
   const rules = [
     [/^\/api\/assets\/batch$/, ['资产上传', '资产管理']],
-    [/^\/api\/bundles(?:\/status)?$/, ["资产管理"]],
+    [/^\/api\/bundles(?:\/(?:status|compliance))?$/, ["资产管理"]],
+    [/^\/api\/privacy\/desense$/, ["运行质检", "资产管理"]],
+    [/^\/api\/sampling\/(?:create|review|finalize)$/, ["标注审核", "资产管理"]],
+    [/^\/api\/disposal\/request$/, ["资产管理", "删除数据"]],
+    [/^\/api\/disposal\/(?:approve|execute)$/, ["删除数据"]],
     [/^\/api\/episodes\/preview$/, ['资产查看', '运行质检', '资产管理']],
     [/^\/api\/episodes\/[^/]+\/preview$/, ['资产管理']],
     [/^\/api\/imports\/(?:rollback|analyze|server-directory)$/, ["资产上传", "资产管理"]],
@@ -1007,6 +1023,8 @@ function readPermissionFor(pathname) {
     [/^\/api\/exports(?:\/|$)/, ["数据集发布"]], [/^\/api\/datasets$/, ["数据集查看", "数据集发布", "训练调度"]],
     [/^\/api\/training$/, ["训练调度", "数据集查看", "失败样本回流"]], [/^\/api\/nodes$/, ["节点管理"]],
     [/^\/api\/members$/, ["成员管理"]], [/^\/api\/rules$/, ["规则管理", "运行质检", "资产查看"]],
+    [/^\/api\/audit\/export$/, ["成员管理", "平台设置"]],
+    [/^\/api\/disposal\/[^/]+\/certificate$/, ["资产管理", "平台设置", "成员管理"]],
     [/^\/api\/ops$/, ["平台设置"]],
   ];
   return rules.find(([pattern]) => pattern.test(pathname))?.[1] || null;
@@ -1200,9 +1218,13 @@ function scopedState(state, user, options = {}) {
   const canReadAnnotations = hasPermission(user, ["标注查看", "标注编辑", "标注审核"]);
   const annotationImports = canReadAnnotations ? history((state.annotationImports || []).filter(item => item.bundleId && bundleIds.has(item.bundleId)).map(item => ({ ...item, sources: (item.sources || []).filter(source => assetIds.has(source.assetId)) })).filter(item => item.sources.length || !item.bundleId)) : [];
   const legacyAnnotations = canReadAnnotations ? (state.legacyAnnotations || []).filter(item => item.assetId && assetIds.has(item.assetId) && typeAllowed(user, item.type)) : [];
+  const privacyReports = (state.privacyReports || []).filter(item => item.bundleId && bundleIds.has(item.bundleId));
+  const samplingReviews = canReadAnnotations ? (state.samplingReviews || []).filter(item => !item.bundleId || bundleIds.has(item.bundleId)) : [];
+  const disposalRequests = hasPermission(user, ["资产管理", "平台设置", "成员管理", "删除数据"]) ? (state.disposalRequests || []).filter(item => !item.bundleId || bundleIds.has(item.bundleId) || item.status === "已销毁") : [];
   return {
     assets, assetTotal: allAssets.length, assetLimit: assetLimit || allAssets.length, assetsTruncated: Boolean(assetLimit && allAssets.length > assets.length), historyLimit: historyLimit || null,
     tasks, issues, annotations, annotationStandards, annotationGroups, exceptionReviews,
+    privacyReports, samplingReviews, disposalRequests,
     annotationImports, legacyAnnotations, issueHistorySummary: state.issueHistorySummary || { archivedCount: 0, lastCompactedAt: null },
     notificationsReadAt: state.notificationsReadAt || null, settings: state.settings || {},
     v6Workflows, nodes, qcBatches, runs, datasets, trainingJobs, feedbackSamples, rules,
@@ -1299,8 +1321,12 @@ function readBody(req, limit = 10 * 1024 * 1024) {
 function safeName(name) { return String(name || "file").replace(/[^a-zA-Z0-9._-]/g, "_").slice(-180); }
 function mergeRecord(list, record) { const index = list.findIndex(item => item.id === record.id); if (index >= 0) list[index] = { ...list[index], ...record }; else list.unshift(record); }
 function audit(state, action, target, detail, user = "系统") {
-  state.audit.unshift({ time: new Date().toLocaleString("zh-CN", { hour12: false }), user, action, target, detail });
+  const isoTime = new Date().toISOString();
+  const time = new Date(isoTime).toLocaleString("zh-CN", { hour12: false });
+  const entry = { time, isoTime, user, action, target, detail };
+  state.audit.unshift(entry);
   state.audit = state.audit.slice(0, 1000);
+  p1.appendAuditLog(workDir, entry);
 }
 
 function deriveNodeStatus(node) {
@@ -2509,7 +2535,12 @@ function buildBundleManifest(state, options = {}) {
   });
   const recordByAssetId = new Map(episodeRecords.map(item => [item.asset.id, item]));
   const lerobot = options.lerobot ? { ...options.lerobot, directory: options.lerobot.relativeDirectory || options.lerobot.directory, sourceVersion: options.lerobot.sourceVersion || options.lerobot.version, targetVersion: options.lerobot.targetVersion || "v3.0", trainingReady: options.lerobot.trainingReady === true } : null;
-  const manifest = { schemaVersion: "1.4", id, name, targetFormat: format, createdAt, batchId: bundleId, batchName: batch.batchName, scope: "当前生产批次门禁通过", contents, episodeCount: episodeRecords.length, fileCount: assets.length, assetCount: assets.length, expectedMediaViews, expectedMediaViewCount: mediaViewPolicy.expectedCount, mediaViewPolicySource: mediaViewPolicy.source, lerobot, sourceFormats: [...new Set(assets.map(asset => asset.format).filter(Boolean))], annotationCount: episodeRecords.filter(item => item.approved).length, annotationsFile: episodeRecords.some(item => item.approved) ? `${id}-annotations.jsonl` : null, episodes: episodeRecords.map(episode => ({ episodeId: `EP-${String(episode.episodeIndex).padStart(6, "0")}`, episodeIndex: episode.episodeIndex, taskId: episode.asset.taskId || null, instruction: episode.instruction, trajectory: fileRef(episode.asset), videos: episode.videos, review: { status: episode.approved ? "approved" : "missing", source: episode.annotation?.autoImported ? "source-jsonl-auto-import" : "manual", reviewer: episode.annotation?.autoImported ? "系统自动导入" : episode.standard?.reviewer || "", reviewedAt: episode.annotation?.autoImported ? episode.annotation.reviewedAt : episode.standard?.reviewedAt || episode.standard?.updatedAt || null } })), assets: assets.map(asset => {
+  const storedBundle = (state.bundles || []).find(item => item.id === bundleId) || {};
+  const activePrivacy = activePrivacyReportForBundle(state, bundleId, assets);
+  const latestSampling = latestSamplingForBundle(state, bundleId);
+  const complianceFingerprint = p1.bundleComplianceFingerprint(assets, activePrivacy);
+  const complianceEval = p1.evaluateComplianceRecord(storedBundle.compliance, complianceFingerprint, activePrivacy);
+  const manifest = { schemaVersion: "1.4", id, name, targetFormat: format, createdAt, batchId: bundleId, batchName: batch.batchName, scope: "当前生产批次门禁通过", contents, episodeCount: episodeRecords.length, fileCount: assets.length, assetCount: assets.length, expectedMediaViews, expectedMediaViewCount: mediaViewPolicy.expectedCount, mediaViewPolicySource: mediaViewPolicy.source, lerobot, sourceFormats: [...new Set(assets.map(asset => asset.format).filter(Boolean))], annotationCount: episodeRecords.filter(item => item.approved).length, annotationsFile: episodeRecords.some(item => item.approved) ? `${id}-annotations.jsonl` : null, compliance: storedBundle.compliance ? { ...storedBundle.compliance, evaluatedStatus: complianceEval.status, approved: complianceEval.approved } : null, privacy: activePrivacy ? { id: activePrivacy.id, status: activePrivacy.status, mode: activePrivacy.mode, style: activePrivacy.style, engine: activePrivacy.engine, scannedFrames: activePrivacy.scannedFrames, detectedFrames: activePrivacy.detectedFrames, maskApplied: activePrivacy.maskApplied, maskSha256: activePrivacy.maskSha256, checkedAt: activePrivacy.checkedAt } : null, sampling: latestSampling ? { id: latestSampling.id, status: latestSampling.status, metrics: latestSampling.metrics, finalizedAt: latestSampling.finalizedAt || null } : null, episodes: episodeRecords.map(episode => ({ episodeId: `EP-${String(episode.episodeIndex).padStart(6, "0")}`, episodeIndex: episode.episodeIndex, taskId: episode.asset.taskId || null, instruction: episode.instruction, trajectory: fileRef(episode.asset), videos: episode.videos, review: { status: episode.approved ? "approved" : "missing", source: episode.annotation?.autoImported ? "source-jsonl-auto-import" : "manual", reviewer: episode.annotation?.autoImported ? "系统自动导入" : episode.standard?.reviewer || "", reviewedAt: episode.annotation?.autoImported ? episode.annotation.reviewedAt : episode.standard?.reviewedAt || episode.standard?.updatedAt || null } })), assets: assets.map(asset => {
     const episode = recordByAssetId.get(asset.id), episodeIndex = episodeIndexForAsset(asset);
     return { ...fileRef(asset), episodeIndex: episode?.episodeIndex ?? episodeIndex, episodeId: Number.isInteger(episodeIndex) ? `EP-${String(episodeIndex).padStart(6, "0")}` : null, type: asset.type, sourceRoot: asset.sourceRoot || asset.bundleName || null, bundleId: asset.bundleId || null, bundleRole: asset.bundleRole || null, taskId: asset.taskId || null, quality: { score: asset.score, status: asset.status, template: asset.qcTemplate, lastQcAt: asset.lastQcAt }, containerEvidence: asset.serverFile.deepCheck || asset.serverFile.contentCheck, annotationId: episode?.annotationId || null, annotationInstruction: episode?.instruction || null };
   }) };
@@ -2683,6 +2714,93 @@ function registerUmiSessionDirectory(state, body, user, preparedScan = null) {
   }
 }
 
+function bundleAssetsFingerprint(assets = []) {
+  return p1.sha256Hex(JSON.stringify(assets.map(asset => `${asset.id}:${asset.serverFile?.sha256 || ""}`).sort()));
+}
+
+function activePrivacyReportForBundle(state, bundleId, bundleAssets = null) {
+  const assets = bundleAssets || state.assets.filter(asset => !asset.isDemo && asset.bundleId === bundleId);
+  const currentFp = bundleAssetsFingerprint(assets);
+  const list = (state.privacyReports || []).filter(item => item.bundleId === bundleId);
+  if (!list.length) return null;
+  const fresh = list.find(item => item.sourceFingerprint === currentFp);
+  const latest = fresh || list[0];
+  return { ...latest, fresh: latest.sourceFingerprint === currentFp };
+}
+
+function latestSamplingForBundle(state, bundleId) {
+  const list = (state.samplingReviews || []).filter(item => item.bundleId === bundleId);
+  return list.length ? list[0] : null;
+}
+
+async function runPrivacyDesensing(state, bundleId, options = {}, currentUser, progress = () => {}) {
+  const assets = state.assets.filter(asset => !asset.isDemo && asset.bundleId === bundleId && typeAllowed(currentUser, asset.type));
+  if (!assets.length) { const error = new Error("数据包不存在或当前账号无权访问"); error.status = 404; throw error; }
+  const python = findLerobotPython();
+  if (!python) { const error = new Error("视频隐私脱敏需要已配置的 Python 运行时"); error.status = 503; throw error; }
+  const mode = String(options.mode || "auto-face-blur").trim();
+  const style = String(options.style || "blur").trim();
+  const sampleStride = Math.max(1, Math.min(30, Math.floor(Number(options.sampleStride || 1))));
+  const staticRois = Array.isArray(options.staticRois) ? options.staticRois : [];
+  const episodeAssets = assets.filter(isLogicalEpisodeAsset);
+  const episodes = [];
+  for (const asset of episodeAssets) {
+    const epIndex = episodeIndexForAsset(asset);
+    if (isHdf5SequenceAsset(asset) && asset.serverFile?.storedName) {
+      const sequence = hdf5Sequence.readSequenceManifest(path.join(uploadDir, asset.serverFile.storedName));
+      episodes.push({
+        assetId: asset.id,
+        episodeIndex: epIndex,
+        kind: "hdf5-sequence",
+        cameras: ["camera_0", "camera_1", "camera_2", "camera_3"],
+        files: sequence.members.map(member => ({ path: member.absolutePath, relativePath: member.relativePath })),
+      });
+    } else if (isUmiSessionAsset(asset) && asset.serverFile?.storedName) {
+      const session = umiData.readUmiManifest(path.join(uploadDir, asset.serverFile.storedName));
+      if (session.required?.video) {
+        episodes.push({
+          assetId: asset.id,
+          episodeIndex: epIndex,
+          kind: "video",
+          videos: [{ camera: "observation.images.camera_0", path: session.required.video }],
+        });
+      }
+    } else {
+      const videos = mediaViewsForEpisode(assets, epIndex)
+        .filter(item => item.asset?.serverFile?.storedName)
+        .map(item => ({ camera: item.view, path: path.join(uploadDir, item.asset.serverFile.storedName) }));
+      if (videos.length) {
+        episodes.push({ assetId: asset.id, episodeIndex: epIndex, kind: "video", videos });
+      }
+    }
+  }
+  if (!episodes.length) { const error = new Error("当前批次没有可扫描的视频或 HDF5 图像序列"); error.status = 400; throw error; }
+  const sourceFingerprint = bundleAssetsFingerprint(assets);
+  const runDir = path.join(privacyDir, safeName(bundleId), sourceFingerprint.slice(0, 16));
+  fs.mkdirSync(runDir, { recursive: true });
+  const manifestPath = path.join(runDir, "privacy-manifest.json");
+  const reportPath = path.join(runDir, "report.json");
+  const masksPath = path.join(runDir, "masks.json");
+  fs.writeFileSync(manifestPath, JSON.stringify({ bundleId, sourceFingerprint, mode, style, sampleStride, staticRois, episodes }, null, 2), "utf8");
+  const { stdout } = await runCommandWithProgress(python, ["-X", "utf8", path.join(root, "tools", "privacy_desense.py"), "--manifest", manifestPath, "--report", reportPath, "--masks", masksPath], {
+    timeout: 600000, maxBuffer: 16 * 1024 * 1024,
+    onProgress: item => progress({ completed: Number(item.completed || 0), total: Number(item.total || episodes.length), message: `正在扫描隐私画面 ${item.completed || 0}/${item.total || episodes.length}` }),
+  });
+  const parsed = JSON.parse(String(stdout || "").trim());
+  const record = {
+    id: `PRV-${Date.now().toString(36).toUpperCase()}`,
+    bundleId,
+    sourceFingerprint,
+    checkedAt: new Date().toISOString(),
+    operator: currentUser.name,
+    ...parsed,
+  };
+  state.privacyReports = [record, ...(state.privacyReports || []).filter(item => item.bundleId !== bundleId || item.sourceFingerprint !== sourceFingerprint)].slice(0, 200);
+  audit(state, "执行视频隐私脱敏扫描", bundleId, `${mode} · ${style} · 扫描 ${record.scannedFrames} 帧 · 命中 ${record.detectedFrames} 帧 · 状态 ${record.status}`, currentUser.name);
+  writeState(state);
+  return record;
+}
+
 function bundleGate(state, bundleId, user = null) {
   const assets = state.assets.filter(asset => !asset.isDemo && asset.bundleId === bundleId && typeAllowed(user, asset.type));
   if (!assets.length) return null;
@@ -2706,11 +2824,23 @@ function bundleGate(state, bundleId, user = null) {
   const uploadComplete = originalCount === assets.length && assets.length > 0, complete = requiredRoles.length > 0 && missingRoles.length === 0;
   const qcReady = uploadComplete && complete;
   const productionEvidencePending = assets.filter(asset => !hasProductionEvidence(asset)).length;
-  const ready = productionEvidencePending === 0 && qcReady && episodeMediaPending === 0 && qcCount === assets.length && assets.every(asset => asset.status === "已通过") && issues.length === 0 && annotationPending.length === 0;
-  const derivedStatus = ready ? "可提交验收" : !uploadComplete ? "上传中" : issues.length ? "需处理" : episodeMediaPending || !complete ? "待补齐" : qcCount < assets.length || productionEvidencePending ? "待质检" : annotationPending.length ? "待标注" : "待转换";
+  const complianceCfg = state.settings?.compliance || {};
+  const privacyReport = activePrivacyReportForBundle(state, bundleId, assets);
+  const privacyOk = Boolean(privacyReport?.fresh && ["clean", "masked"].includes(privacyReport.status));
+  const privacyBlocked = Boolean(privacyReport?.fresh && ["review_required", "capability_blocked"].includes(privacyReport.status));
+  const complianceFingerprint = p1.bundleComplianceFingerprint(assets, privacyReport);
+  const complianceEval = p1.evaluateComplianceRecord(stored.compliance, complianceFingerprint, privacyReport);
+  const latestSampling = latestSamplingForBundle(state, bundleId);
+  const samplingOk = Boolean(latestSampling && latestSampling.status === "已通过" && latestSampling.metrics?.passed === true);
+  const samplingBlocked = Boolean(latestSampling && latestSampling.status === "未通过");
+  const complianceGateOk = !complianceCfg.requireComplianceGate || complianceEval.approved;
+  const privacyGateOk = !privacyBlocked && (!complianceCfg.requirePrivacyScan || privacyOk);
+  const samplingGateOk = !samplingBlocked && (!complianceCfg.requireSamplingGate || samplingOk);
+  const ready = productionEvidencePending === 0 && qcReady && episodeMediaPending === 0 && qcCount === assets.length && assets.every(asset => asset.status === "已通过") && issues.length === 0 && annotationPending.length === 0 && complianceGateOk && privacyGateOk && samplingGateOk;
+  const derivedStatus = ready ? "可提交验收" : !uploadComplete ? "上传中" : issues.length || privacyBlocked || samplingBlocked ? "需处理" : episodeMediaPending || !complete ? "待补齐" : qcCount < assets.length || productionEvidencePending ? "待质检" : annotationPending.length ? "待标注" : (!privacyGateOk || !complianceGateOk || !samplingGateOk) ? "待合规审核" : "待转换";
   const status = ready && stored.gateVersion === "episode-v2" && ["待验收", "已验收", "已归档"].includes(stored.status) ? stored.status : derivedStatus;
   const dataRecordCount = episodeAssets.length ? episodeAssets.reduce((sum, asset) => sum + (isHdf5SequenceAsset(asset) || isUmiSessionAsset(asset) ? Math.max(1, Number(asset.frameCount || asset.serverFile?.fileCount || 1)) : 1), 0) : assets.filter(asset => asset.bundleRole === 'trajectory').length;
-  return { id: bundleId, name: stored.name || assets[0].bundleName || bundleId, type: assets[0].type, preset: stored.preset || assets[0].bundlePreset || "", gateVersion: stored.gateVersion || "", assetCount: assets.length, productionEvidencePending, episodeCount: episodeAssetIds.size, dataRecordCount, roles, requiredRoles, missingRoles, complete, uploadComplete, qcReady, episodeMediaPending, expectedMediaViews, expectedMediaViewCount: mediaViewPolicy.expectedCount, mediaViewPolicySource: mediaViewPolicy.source, mediaViewCount: actualMediaViews.size, missingViewCount, originalCount, qcCount, issueCount: issues.length, annotationCount: episodeAssetIds.size, annotationPending: annotationPending.length, ready, status, submittedAt: stored.submittedAt || null, submittedBy: stored.submittedBy || null, acceptedAt: stored.acceptedAt || null, acceptedBy: stored.acceptedBy || null, acceptanceNote: stored.acceptanceNote || "" };
+  return { id: bundleId, name: stored.name || assets[0].bundleName || bundleId, type: assets[0].type, preset: stored.preset || assets[0].bundlePreset || "", gateVersion: stored.gateVersion || "", assetCount: assets.length, productionEvidencePending, episodeCount: episodeAssetIds.size, dataRecordCount, roles, requiredRoles, missingRoles, complete, uploadComplete, qcReady, episodeMediaPending, expectedMediaViews, expectedMediaViewCount: mediaViewPolicy.expectedCount, mediaViewPolicySource: mediaViewPolicy.source, mediaViewCount: actualMediaViews.size, missingViewCount, originalCount, qcCount, issueCount: issues.length, annotationCount: episodeAssetIds.size, annotationPending: annotationPending.length, privacy: privacyReport ? { id: privacyReport.id, status: privacyReport.status, fresh: privacyReport.fresh, mode: privacyReport.mode, style: privacyReport.style, engine: privacyReport.engine, scannedFrames: privacyReport.scannedFrames, detectedFrames: privacyReport.detectedFrames, maskApplied: privacyReport.maskApplied, checkedAt: privacyReport.checkedAt, message: privacyReport.message } : null, compliance: { ...(stored.compliance || {}), ...complianceEval, required: Boolean(complianceCfg.requireComplianceGate) }, sampling: latestSampling ? { id: latestSampling.id, status: latestSampling.status, metrics: latestSampling.metrics, ratio: latestSampling.ratio, finalizedAt: latestSampling.finalizedAt || null, required: Boolean(complianceCfg.requireSamplingGate) } : { status: "未抽检", required: Boolean(complianceCfg.requireSamplingGate) }, ready, status, submittedAt: stored.submittedAt || null, submittedBy: stored.submittedBy || null, acceptedAt: stored.acceptedAt || null, acceptedBy: stored.acceptedBy || null, acceptanceNote: stored.acceptanceNote || "" };
 }
 
 function bundleList(state, user = null) {
@@ -2732,9 +2862,11 @@ function deriveV6Workflow(state, bundleId, user = null) {
     start: true,
     pico_upload: uploaded,
     capture_complete: assets.length > 0,
+    desensing: Boolean(gate.privacy?.fresh && ["clean", "masked"].includes(gate.privacy.status)),
     algo_auto_checker: qcDone,
     create_inspect_nodes: qcDone,
     human_case_inspect: qcDone && openIssues === 0,
+    human_case_sample: Boolean(gate.sampling?.status === "已通过" && gate.sampling?.metrics?.passed === true),
     delivery_packaging: Boolean(exportJob),
     delivery_packaging_skip_sem: Boolean(exportJob),
     lerobot_v6: deliveryDone,
@@ -3009,6 +3141,37 @@ async function handleApi(req, res, pathname, url) {
     return true;
   }
 
+  if (req.method === "GET" && pathname === "/api/audit/export") {
+    const format = String(url.searchParams.get("format") || "json").toLowerCase();
+    const archive = p1.readAuditArchive(workDir, {
+      from: url.searchParams.get("from") || undefined,
+      to: url.searchParams.get("to") || undefined,
+      action: url.searchParams.get("action") || undefined,
+      limit: Number(url.searchParams.get("limit") || 50000),
+    });
+    const entries = archive.entries.length ? archive.entries : (state.audit || []);
+    if (format === "jsonl") {
+      const text = entries.map(item => JSON.stringify(item)).join("\n") + (entries.length ? "\n" : "");
+      const payload = Buffer.from(text, "utf8");
+      res.writeHead(200, securityHeaders({ "Content-Type": "application/x-ndjson; charset=utf-8", "Content-Disposition": `attachment; filename="audit-archive-${new Date().toISOString().slice(0, 10)}.jsonl"`, "Content-Length": payload.length, "Cache-Control": "no-store" }));
+      res.end(payload);
+      return true;
+    }
+    sendJson(res, 200, { ok: true, total: entries.length, truncated: Boolean(archive.truncated), files: archive.files, entries });
+    return true;
+  }
+  const disposalCertRoute = /^\/api\/disposal\/([^/]+)\/certificate$/.exec(pathname);
+  if (req.method === "GET" && disposalCertRoute) {
+    const id = decodeURIComponent(disposalCertRoute[1]);
+    const record = (state.disposalRequests || []).find(item => item.id === id);
+    if (!record || !record.certificateFile) { sendError(res, 404, "销毁回执不存在"); return true; }
+    const target = path.resolve(disposalDir, path.basename(record.certificateFile));
+    if (!target.startsWith(path.resolve(disposalDir) + path.sep) || !fs.existsSync(target)) { sendError(res, 404, "销毁回执文件缺失"); return true; }
+    const payload = fs.readFileSync(target);
+    res.writeHead(200, securityHeaders({ "Content-Type": "application/json; charset=utf-8", "Content-Disposition": `attachment; filename="${safeName(record.id)}-certificate.json"`, "Content-Length": payload.length, "Cache-Control": "no-store" }));
+    res.end(payload);
+    return true;
+  }
   if (req.method === "GET" && pathname === "/api/state/summary") {
     sendJson(res, 200, { ok: true, ...scopedStateSummary(state, currentUser), rolePolicies: ROLE_POLICIES, authMode: "local", currentUser: publicUser(currentUser), accessScope: { role: currentUser.role, domain: currentUser.domain } });
     return true;
@@ -3288,13 +3451,347 @@ async function handleApi(req, res, pathname, url) {
       const id = String(body.id || "").trim(), nextStatus = String(body.status || "").trim(), allowed = ["待验收", "已验收", "已归档"];
       if (!id || !allowed.includes(nextStatus)) throw new Error("数据包验收参数无效");
       const gate = bundleGate(state, id, currentUser); if (!gate) { const error = new Error("数据包不存在或当前账号无权访问"); error.status = 404; throw error; }
-      if (!gate.ready) { const error = new Error(`数据包尚未达到验收门禁：必需分组 ${gate.missingRoles?.length ? `缺少 ${gate.missingRoles.join("、")}` : "完整"}，上传 ${gate.originalCount}/${gate.assetCount}，视角不完整 Episode ${gate.episodeMediaPending}（缺 ${gate.missingViewCount || 0} 个视角），已质检 ${gate.qcCount}/${gate.assetCount}，缺少当前完整检查证据 ${gate.productionEvidencePending}，未关闭问题 ${gate.issueCount}，待审核标注 ${gate.annotationPending || 0}`); error.status = 409; error.extra = { bundle: gate }; throw error; }
+      if (!gate.ready) {
+        const extraReasons = [];
+        if (gate.privacy && ["review_required", "capability_blocked"].includes(gate.privacy.status)) extraReasons.push(`隐私脱敏阻塞（${gate.privacy.status}）`);
+        if (gate.compliance?.required && !gate.compliance.approved) extraReasons.push(`合规自评估未通过（${gate.compliance.reason || gate.compliance.status}）`);
+        if (gate.sampling?.status === "未通过" || (gate.sampling?.required && gate.sampling.status !== "已通过")) extraReasons.push(`标注抽检未通过（${gate.sampling?.status || "未抽检"}）`);
+        const error = new Error(`数据包尚未达到验收门禁：必需分组 ${gate.missingRoles?.length ? `缺少 ${gate.missingRoles.join("、")}` : "完整"}，上传 ${gate.originalCount}/${gate.assetCount}，视角不完整 Episode ${gate.episodeMediaPending}（缺 ${gate.missingViewCount || 0} 个视角），已质检 ${gate.qcCount}/${gate.assetCount}，缺少当前完整检查证据 ${gate.productionEvidencePending}，未关闭问题 ${gate.issueCount}，待审核标注 ${gate.annotationPending || 0}${extraReasons.length ? `，${extraReasons.join("，")}` : ""}`); error.status = 409; error.extra = { bundle: gate }; throw error;
+      }
       const transitions = { "可提交验收": ["待验收"], "待验收": ["已验收"], "已验收": ["已归档"], "已归档": [] };
       if (!(transitions[gate.status] || []).includes(nextStatus)) { const error = new Error(`批次不能从“${gate.status}”再次变更为“${nextStatus}”`); error.status = 409; error.extra = { currentStatus: gate.status, nextStatus }; throw error; }
       if (nextStatus === "已验收" && !isAdministrator(currentUser)) { const error = new Error("只有数据治理负责人可以签署批次验收"); error.status = 403; throw error; }
       if (nextStatus === "已归档" && !isAdministrator(currentUser)) { const error = new Error("只有数据治理负责人可以归档批次"); error.status = 403; throw error; }
       const now = new Date().toISOString(), record = { id, name: gate.name, type: gate.type, preset: gate.preset, status: nextStatus, gateVersion: "episode-v2", updatedAt: now, ...(nextStatus === "待验收" ? { submittedAt: now, submittedBy: currentUser.name, acceptanceNote: String(body.note || "已满足数据包验收门禁") } : {}), ...(nextStatus === "已验收" ? { acceptedAt: now, acceptedBy: currentUser.name, acceptanceNote: String(body.note || "数据包验收通过") } : {}) };
       mergeRecord(state.bundles, record); audit(state, nextStatus === "已验收" ? "签署数据包验收" : nextStatus === "已归档" ? "归档数据包" : "提交数据包验收", id, `${gate.name} · ${nextStatus} · ${body.note || ""}`, currentUser.name); writeState(state); sendJson(res, 200, { ok: true, bundle: bundleGate(state, id, currentUser), bundles: bundleList(state, currentUser) }); return true;
+    }
+    if (pathname === "/api/bundles/compliance") {
+      const bundleId = String(body.bundleId || body.id || "").trim();
+      if (!bundleId) throw new Error("数据包编号不能为空");
+      const assets = state.assets.filter(asset => !asset.isDemo && asset.bundleId === bundleId && typeAllowed(currentUser, asset.type));
+      if (!assets.length) { const error = new Error("数据包不存在或当前账号无权访问"); error.status = 404; throw error; }
+      const licenseType = String(body.licenseType || "").trim();
+      if (!p1.LICENSE_TYPES.includes(licenseType)) throw new Error(`授权类型无效，可选：${p1.LICENSE_TYPES.join(" / ")}`);
+      const privacyReport = activePrivacyReportForBundle(state, bundleId, assets);
+      const fingerprint = p1.bundleComplianceFingerprint(assets, privacyReport);
+      const compliance = {
+        sourceLegality: body.sourceLegality === true,
+        licenseType,
+        privacyCleared: body.privacyCleared === true,
+        ethicsAndIpChecked: body.ethicsAndIpChecked === true,
+        note: String(body.note || "").trim().slice(0, 500),
+        privacyReportId: privacyReport?.id || null,
+        sourceFingerprint: fingerprint,
+        assessedBy: currentUser.name,
+        assessedById: currentUser.id,
+        assessedAt: new Date().toISOString(),
+      };
+      const evaluated = p1.evaluateComplianceRecord(compliance, fingerprint, privacyReport);
+      if (evaluated.privacyHasUnmaskedHits && compliance.privacyCleared) {
+        const error = new Error(evaluated.reason);
+        error.status = 409;
+        throw error;
+      }
+      const existing = (state.bundles || []).find(item => item.id === bundleId);
+      mergeRecord(state.bundles, { id: bundleId, name: existing?.name || assets[0].bundleName || bundleId, type: assets[0].type, preset: existing?.preset || assets[0].bundlePreset || "", compliance, updatedAt: compliance.assessedAt });
+      audit(state, "提交合规自评估", bundleId, `授权=${licenseType} · 结论=${evaluated.approved ? "通过" : evaluated.status} · ${compliance.note || "无备注"}`, currentUser.name);
+      writeState(state);
+      sendJson(res, 200, { ok: true, compliance: { ...compliance, ...evaluated }, bundle: bundleGate(state, bundleId, currentUser), bundles: bundleList(state, currentUser) });
+      return true;
+    }
+    if (pathname === "/api/privacy/desense") {
+      const bundleId = String(body.bundleId || "").trim();
+      if (!bundleId) throw new Error("数据包编号不能为空");
+      const report = await runPrivacyDesensing(state, bundleId, body, currentUser, req.progress);
+      sendJson(res, 200, { ok: true, report, bundle: bundleGate(state, bundleId, currentUser), privacyReports: state.privacyReports.filter(item => item.bundleId === bundleId) });
+      return true;
+    }
+    if (pathname === "/api/sampling/create") {
+      const bundleId = String(body.bundleId || "").trim();
+      if (!bundleId) throw new Error("数据包编号不能为空");
+      const assets = state.assets.filter(asset => !asset.isDemo && asset.bundleId === bundleId && typeAllowed(currentUser, asset.type));
+      if (!assets.length) { const error = new Error("数据包不存在或当前账号无权访问"); error.status = 404; throw error; }
+      const episodeAssets = assets.filter(isLogicalEpisodeAsset);
+      if (!episodeAssets.length) throw new Error("当前批次没有可抽检的 Episode");
+      const complianceCfg = state.settings?.compliance || defaultSettings().compliance;
+      const ratio = Number(body.ratio ?? complianceCfg.samplingRatio ?? 0.2);
+      const threshold = Number(body.threshold ?? complianceCfg.samplingPassThreshold ?? 0.95);
+      const episodes = episodeAssets.map(asset => {
+        const epIdx = episodeIndexForAsset(asset);
+        const groupKey = annotationGroupKeyForAsset(asset);
+        const standard = annotationStandardFor(state, groupKey);
+        const ann = state.annotations.find(item => item.assetId === asset.id && isCurrentAnnotation(state, item));
+        const hasExceptionReview = (state.exceptionReviews || []).some(item => item.assetId === asset.id);
+        return {
+          assetId: asset.id,
+          episodeIndex: epIdx,
+          episodeId: `${bundleId}:EP-${String(epIdx).padStart(6, "0")}`,
+          score: asset.score,
+          hasExceptionReview,
+          wasRejected: standard?.status === "已驳回" || ann?.status === "已驳回",
+          instruction: annotationInstructionForAsset(state, asset) || standard?.instruction || ann?.instruction || "",
+          originalOutcome: ann?.outcome || "pass",
+          annotator: ann?.autoImported ? "系统自动导入" : (standard?.updatedBy || ann?.annotator || ""),
+        };
+      });
+      const picked = p1.selectSamplingEpisodes(episodes, { ratio, minCount: body.minCount || 1, seed: body.seed, prioritizeRisk: body.prioritizeRisk !== false });
+      const metrics = p1.computeSamplingMetrics(picked.selected, threshold);
+      const record = {
+        id: `SMP-${Date.now().toString(36).toUpperCase()}`,
+        bundleId,
+        bundleName: assets[0].bundleName || bundleId,
+        type: assets[0].type,
+        seed: picked.seed,
+        ratio: picked.ratio,
+        threshold,
+        status: "抽检中",
+        items: picked.selected,
+        metrics,
+        createdAt: new Date().toISOString(),
+        createdBy: currentUser.name,
+        createdById: currentUser.id,
+      };
+      state.samplingReviews = [record, ...(state.samplingReviews || [])].slice(0, 200);
+      audit(state, "创建标注抽检单", record.id, `${bundleId} · 抽检 ${record.items.length}/${episodes.length} 条（比例 ${Math.round(picked.ratio * 100)}%，门槛 ${Math.round(threshold * 100)}%）`, currentUser.name);
+      writeState(state);
+      sendJson(res, 201, { ok: true, sampling: record, bundle: bundleGate(state, bundleId, currentUser) });
+      return true;
+    }
+    if (pathname === "/api/sampling/review") {
+      const samplingId = String(body.samplingId || "").trim(), assetId = String(body.assetId || "").trim();
+      const verdict = String(body.verdict || "").trim();
+      if (!samplingId || !assetId || !["pass", "mismatch"].includes(verdict)) throw new Error("抽检复核参数无效（verdict 仅支持 pass / mismatch）");
+      const record = (state.samplingReviews || []).find(item => item.id === samplingId);
+      if (!record) { const error = new Error("抽检单不存在"); error.status = 404; throw error; }
+      assertTypeAllowed(currentUser, record.type);
+      if (record.status !== "抽检中") { const error = new Error(`抽检单已结束（${record.status}），不能继续修改`); error.status = 409; throw error; }
+      const item = (record.items || []).find(entry => entry.assetId === assetId);
+      if (!item) { const error = new Error("该 Episode 不在本抽检单范围内"); error.status = 404; throw error; }
+      const isSelf = Boolean(item.annotator && item.annotator === currentUser.name);
+      if (isSelf && !body.allowSelfReview) {
+        const error = new Error("遵循 GB/T 42755 职责分离要求，原则上需由他人独立复核；若单人环境确需自复核，请显式传入 allowSelfReview=true 并记入审计");
+        error.status = 409;
+        throw error;
+      }
+      if (verdict === "mismatch" && String(body.note || "").trim().length < 2) throw new Error("判定为分歧/不合格时请填写具体偏差说明");
+      Object.assign(item, {
+        status: "reviewed",
+        verdict,
+        reviewOutcome: String(body.reviewOutcome || (verdict === "pass" ? item.originalOutcome || "pass" : "mismatch")).trim(),
+        note: String(body.note || "").trim().slice(0, 400),
+        selfReviewOverride: isSelf ? true : false,
+        reviewedBy: currentUser.name,
+        reviewedById: currentUser.id,
+        reviewedAt: new Date().toISOString(),
+      });
+      record.metrics = p1.computeSamplingMetrics(record.items, record.threshold);
+      record.updatedAt = item.reviewedAt;
+      audit(state, "提交标注抽检复核", `${record.id}:${item.episodeId}`, `结论=${verdict}${isSelf ? "（单人自复核豁免）" : ""} · ${item.note || "无备注"}`, currentUser.name);
+      writeState(state);
+      sendJson(res, 200, { ok: true, sampling: record });
+      return true;
+    }
+    if (pathname === "/api/sampling/finalize") {
+      const samplingId = String(body.samplingId || "").trim();
+      const record = (state.samplingReviews || []).find(item => item.id === samplingId);
+      if (!record) { const error = new Error("抽检单不存在"); error.status = 404; throw error; }
+      assertTypeAllowed(currentUser, record.type);
+      if (record.status !== "抽检中") { const error = new Error(`抽检单已结束（${record.status}）`); error.status = 409; throw error; }
+      record.metrics = p1.computeSamplingMetrics(record.items, record.threshold);
+      if (!record.metrics.complete) { const error = new Error(`尚有 ${record.metrics.pendingCount} 条抽检样本未完成复核`); error.status = 409; throw error; }
+      record.status = record.metrics.passed ? "已通过" : "未通过";
+      record.finalizedAt = new Date().toISOString();
+      record.finalizedBy = currentUser.name;
+      if (!record.metrics.passed && body.rejectAnnotationOnFail !== false) {
+        const bundleAssets = state.assets.filter(asset => !asset.isDemo && asset.bundleId === record.bundleId && isLogicalEpisodeAsset(asset));
+        const groupKeys = [...new Set(bundleAssets.map(asset => annotationGroupKeyForAsset(asset)).filter(Boolean))];
+        groupKeys.forEach(key => {
+          if (state.annotationStandards[key]) {
+            state.annotationStandards[key] = { ...state.annotationStandards[key], status: "已驳回", reviewNote: `抽检未通过（通过率 ${record.metrics.passRatePercent}% < 门槛 ${Math.round(record.threshold * 100)}%）`, reviewer: currentUser.name, reviewedAt: record.finalizedAt };
+          }
+        });
+      }
+      audit(state, "完结标注抽检单", record.id, `${record.bundleId} · ${record.status} · 通过率 ${record.metrics.passRatePercent}% · 一致率 ${record.metrics.agreementPercent}% · Kappa=${record.metrics.cohenKappa ?? "N/A"}`, currentUser.name);
+      writeState(state);
+      sendJson(res, 200, { ok: true, sampling: record, bundle: bundleGate(state, record.bundleId, currentUser) });
+      return true;
+    }
+    if (pathname === "/api/disposal/request") {
+      const bundleId = String(body.bundleId || "").trim();
+      const ids = [...new Set((Array.isArray(body.assetIds) ? body.assetIds : []).map(value => String(value).trim()).filter(Boolean))];
+      const reasonCode = String(body.reasonCode || "").trim();
+      const reasonDetail = String(body.reasonDetail || "").trim();
+      if (!p1.DISPOSAL_REASONS[reasonCode]) throw new Error(`销毁原因类型无效，可选：${Object.keys(p1.DISPOSAL_REASONS).join(", ")}`);
+      if (reasonDetail.length < 4) throw new Error("请填写至少 4 个字的销毁依据说明");
+      if (!bundleId && !ids.length) throw new Error("请指定要销毁的批次编号或资产编号列表");
+      const selected = ids.length
+        ? ids.map(id => state.assets.find(item => item.id === id)).filter(Boolean)
+        : state.assets.filter(asset => !asset.isDemo && asset.bundleId === bundleId);
+      if (!selected.length) { const error = new Error("指定范围内没有可销毁的数据资产"); error.status = 404; throw error; }
+      selected.forEach(asset => assertTypeAllowed(currentUser, asset.type));
+      const relatedExports = state.exports.filter(job => (bundleId && job.batchId === bundleId) || (job.assetIds || []).some(id => selected.some(asset => asset.id === id)));
+      const includeDeliveries = body.includeDeliveries === true;
+      if (relatedExports.length && !includeDeliveries) {
+        const error = new Error(`目标资产关联 ${relatedExports.length} 份交付记录，请显式勾选 includeDeliveries=true 以连同交付产物一并申请销毁`);
+        error.status = 409;
+        throw error;
+      }
+      const targetSnapshot = selected.map(asset => ({
+        id: asset.id,
+        name: asset.name,
+        type: asset.type,
+        bundleId: asset.bundleId || null,
+        storedName: asset.serverFile?.storedName || null,
+        mode: asset.serverFile?.mode || "managed-upload",
+        sourceDirectory: asset.sourceDirectory || asset.serverFile?.sourceRoot || null,
+        sha256: asset.serverFile?.sha256 || null,
+        size: Number(asset.serverFile?.size || asset.size || 0),
+      }));
+      const requestRecord = {
+        id: `DISP-${Date.now().toString(36).toUpperCase()}`,
+        bundleId: bundleId || selected[0].bundleId || null,
+        type: selected[0].type,
+        reasonCode,
+        reasonLabel: p1.DISPOSAL_REASONS[reasonCode],
+        reasonDetail,
+        includeDeliveries,
+        status: "待审批",
+        assetIds: selected.map(asset => asset.id),
+        exportIds: includeDeliveries ? relatedExports.map(job => job.id) : [],
+        targetCount: targetSnapshot.length,
+        targetSnapshot,
+        targetDigest: p1.sha256Hex(JSON.stringify(targetSnapshot)),
+        requestedBy: currentUser.name,
+        requestedById: currentUser.id,
+        requestedAt: new Date().toISOString(),
+        approvedBy: null,
+        approvedAt: null,
+        approvalNote: "",
+        executedBy: null,
+        executedAt: null,
+        certificateFile: null,
+        certificateSha256: null,
+      };
+      state.disposalRequests = [requestRecord, ...(state.disposalRequests || [])].slice(0, 200);
+      audit(state, "发起数据安全销毁申请", requestRecord.id, `${requestRecord.reasonLabel} · 资产 ${requestRecord.targetCount} 个 · 交付 ${requestRecord.exportIds.length} 份 · ${reasonDetail}`, currentUser.name);
+      writeState(state);
+      sendJson(res, 201, { ok: true, disposal: requestRecord });
+      return true;
+    }
+    if (pathname === "/api/disposal/approve") {
+      if (!isAdministrator(currentUser) && currentUser.id !== auth.ownerId) {
+        const error = new Error("只有平台所有者或数据治理负责人可以审批数据安全销毁申请");
+        error.status = 403;
+        throw error;
+      }
+      const id = String(body.id || "").trim(), decision = String(body.decision || "approve").trim();
+      const record = (state.disposalRequests || []).find(item => item.id === id);
+      if (!record) { const error = new Error("销毁申请不存在"); error.status = 404; throw error; }
+      if (record.status !== "待审批") { const error = new Error(`销毁申请当前状态为“${record.status}”，不能重复审批`); error.status = 409; throw error; }
+      if (!["approve", "reject"].includes(decision)) throw new Error("审批动作仅支持 approve 或 reject");
+      record.status = decision === "approve" ? "已批准" : "已驳回";
+      record.approvedBy = currentUser.name;
+      record.approvedById = currentUser.id;
+      record.approvedAt = new Date().toISOString();
+      record.approvalNote = String(body.note || "").trim().slice(0, 400);
+      audit(state, decision === "approve" ? "批准数据安全销毁" : "驳回数据安全销毁", record.id, `${record.reasonLabel} · ${record.approvalNote || "无意见"}`, currentUser.name);
+      writeState(state);
+      sendJson(res, 200, { ok: true, disposal: record });
+      return true;
+    }
+    if (pathname === "/api/disposal/execute") {
+      if (!isAdministrator(currentUser) && currentUser.id !== auth.ownerId) {
+        const error = new Error("只有平台所有者或数据治理负责人可以执行不可逆安全销毁");
+        error.status = 403;
+        throw error;
+      }
+      const id = String(body.id || "").trim();
+      const record = (state.disposalRequests || []).find(item => item.id === id);
+      if (!record) { const error = new Error("销毁申请不存在"); error.status = 404; throw error; }
+      if (record.status !== "已批准") { const error = new Error(`必须先获得审批批准才能执行销毁（当前状态：${record.status}）`); error.status = 409; throw error; }
+      const idSet = new Set(record.assetIds || []);
+      const exportIdSet = new Set(record.exportIds || []);
+      const wipedFiles = [];
+      const externalUntouched = [];
+      const targetAssets = state.assets.filter(asset => idSet.has(asset.id));
+      for (const asset of targetAssets) {
+        if (asset.serverFile?.storedName) {
+          const uploadTarget = path.resolve(uploadDir, asset.serverFile.storedName);
+          if (fs.existsSync(uploadTarget)) wipedFiles.push(p1.secureWipeFile(uploadTarget, workDir));
+        }
+        const previewTarget = path.resolve(previewDir, safeName(asset.id));
+        if (fs.existsSync(previewTarget)) wipedFiles.push(...p1.secureWipeDirectory(previewTarget, workDir));
+        if (asset.serverFile?.mode === "external-hdf5-sequence" || asset.serverFile?.mode === "external-umi-session") {
+          externalUntouched.push({ assetId: asset.id, mode: asset.serverFile.mode, sourceRoot: asset.sourceDirectory || asset.serverFile.sourceRoot || asset.relativePath || null, note: "已清除平台托管清单、索引与缓存；外部 NAS/本地源目录原始字节未修改，需由存储管理员按制度同步擦除" });
+        }
+      }
+      if (record.bundleId) {
+        const bundlePrivacyDir = path.resolve(privacyDir, safeName(record.bundleId));
+        if (fs.existsSync(bundlePrivacyDir)) wipedFiles.push(...p1.secureWipeDirectory(bundlePrivacyDir, workDir));
+      }
+      const targetExports = state.exports.filter(job => exportIdSet.has(job.id));
+      for (const job of targetExports) {
+        if (job.fileName) {
+          const manifestFile = path.resolve(exportDir, job.fileName);
+          if (fs.existsSync(manifestFile)) wipedFiles.push(p1.secureWipeFile(manifestFile, workDir));
+        }
+        const annFile = path.resolve(exportDir, `${job.id}-annotations.jsonl`);
+        if (fs.existsSync(annFile)) wipedFiles.push(p1.secureWipeFile(annFile, workDir));
+        const jobDeliveryDir = path.resolve(deliveryDir, safeName(job.id));
+        if (fs.existsSync(jobDeliveryDir)) wipedFiles.push(...p1.secureWipeDirectory(jobDeliveryDir, workDir));
+      }
+      state.assets = state.assets.filter(item => !idSet.has(item.id));
+      state.issues = state.issues.filter(item => !idSet.has(item.assetId));
+      state.annotations = state.annotations.filter(item => !idSet.has(item.assetId));
+      state.exceptionReviews = (state.exceptionReviews || []).filter(item => !idSet.has(item.assetId));
+      state.exports = state.exports.filter(job => !exportIdSet.has(job.id));
+      state.datasets = state.datasets.filter(ds => !(ds.assets || []).some(item => idSet.has(item.id)));
+      state.privacyReports = (state.privacyReports || []).filter(item => !record.bundleId || item.bundleId !== record.bundleId);
+      state.samplingReviews = (state.samplingReviews || []).filter(item => !record.bundleId || item.bundleId !== record.bundleId);
+      targetAssets.forEach(asset => { delete state.episodeTags[`EP-${asset.id}`]; });
+      if (record.bundleId && !state.assets.some(asset => asset.bundleId === record.bundleId)) {
+        state.bundles = (state.bundles || []).filter(item => item.id !== record.bundleId);
+      }
+      const executedAt = new Date().toISOString();
+      const totalWipedBytes = wipedFiles.reduce((sum, item) => sum + Number(item.bytes || 0), 0);
+      const certWritten = p1.writeDisposalCertificate(workDir, {
+        id: record.id,
+        bundleId: record.bundleId,
+        reasonCode: record.reasonCode,
+        reasonLabel: record.reasonLabel,
+        reasonDetail: record.reasonDetail,
+        requestedBy: record.requestedBy,
+        requestedAt: record.requestedAt,
+        approvedBy: record.approvedBy,
+        approvedAt: record.approvedAt,
+        approvalNote: record.approvalNote,
+        executedBy: currentUser.name,
+        executedAt,
+        wipeMethod: "zero-fill-1pass-fsync-unlink",
+        removedAssetCount: targetAssets.length,
+        removedExportCount: targetExports.length,
+        wipedManagedFileCount: wipedFiles.filter(item => item.wiped).length,
+        totalWipedBytes,
+        wipedFiles: wipedFiles.map(item => ({ relativePath: item.relativePath, bytes: item.bytes, sha256Before: item.sha256Before, method: item.method })),
+        externalSourceUntouched: externalUntouched.length > 0,
+        externalUntouched,
+        targetDigest: record.targetDigest,
+      });
+      Object.assign(record, {
+        status: "已销毁",
+        executedBy: currentUser.name,
+        executedById: currentUser.id,
+        executedAt,
+        wipedManagedFileCount: wipedFiles.filter(item => item.wiped).length,
+        totalWipedBytes,
+        externalSourceUntouched: externalUntouched.length > 0,
+        certificateFile: certWritten.fileName,
+        certificateSha256: certWritten.certificate.certificateSha256,
+      });
+      audit(state, "执行数据不可逆安全销毁", record.id, `清除资产 ${targetAssets.length} 个 · 覆写擦除托管文件 ${record.wipedManagedFileCount} 个（${totalWipedBytes} B） · 凭证 SHA-256 ${record.certificateSha256.slice(0, 16)}`, currentUser.name);
+      writeState(state);
+      sendJson(res, 200, { ok: true, disposal: record, certificate: certWritten.certificate });
+      return true;
     }
     if (pathname === "/api/imports/rollback") {
       const bundleId = String(body.bundleId || "").trim(); if (!bundleId) throw new Error("导入批次编号不能为空");
@@ -3772,10 +4269,36 @@ async function handleApi(req, res, pathname, url) {
       mergeRecord(state.rules, record); audit(state, "保存质量规则", id, `${record.name} · ${record.scope} · ${record.threshold}`, body.user || "林晓雯"); writeState(state); sendJson(res, 201, { ok: true, rule: record, rules: state.rules }); return true;
     }
     if (pathname === "/api/settings") {
-      const incoming = body.settings || body, thresholds = incoming.thresholds || {}, video = incoming.video || {}, weights = incoming.issueWeights || {};
+      const incoming = body.settings || body, thresholds = incoming.thresholds || {}, video = incoming.video || {}, hdf5 = incoming.hdf5 || {}, weights = incoming.issueWeights || {}, compliance = incoming.compliance || {};
       const clamp = (value, min, max, fallback) => { const number = Number(value); return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : fallback; };
-      state.settings = { thresholds: { "快速质检": clamp(thresholds["快速质检"], 0, 100, state.settings.thresholds["快速质检"]), "标准质检": clamp(thresholds["标准质检"], 0, 100, state.settings.thresholds["标准质检"]), "全量质检": clamp(thresholds["全量质检"], 0, 100, state.settings.thresholds["全量质检"]), "仅同步检测": clamp(thresholds["仅同步检测"], 0, 100, state.settings.thresholds["仅同步检测"]) }, video: { minWidth: clamp(video.minWidth, 1, 16384, state.settings.video.minWidth), minHeight: clamp(video.minHeight, 1, 16384, state.settings.video.minHeight) }, issueWeights: { high: clamp(weights.high, 1, 100, state.settings.issueWeights.high), medium: clamp(weights.medium, 1, 100, state.settings.issueWeights.medium) } };
-      audit(state, "更新质量门禁", "平台设置", `标准 ${state.settings.thresholds["标准质检"]} 分 · 视频 ${state.settings.video.minWidth}x${state.settings.video.minHeight}`, body.user || "林晓雯"); writeState(state); sendJson(res, 200, { ok: true, settings: state.settings }); return true;
+      const optionalClamp = (value, min, max, fallback) => value === null || value === undefined || String(value).trim() === '' ? fallback : clamp(value, min, max, fallback);
+      const prevCompliance = state.settings.compliance || defaultSettings().compliance;
+      const prevHdf5 = { ...defaultSettings().hdf5, ...(state.settings.hdf5 || {}) };
+      state.settings = {
+        ...state.settings,
+        thresholds: { "快速质检": clamp(thresholds["快速质检"], 0, 100, state.settings.thresholds["快速质检"]), "标准质检": clamp(thresholds["标准质检"], 0, 100, state.settings.thresholds["标准质检"]), "全量质检": clamp(thresholds["全量质检"], 0, 100, state.settings.thresholds["全量质检"]), "仅同步检测": clamp(thresholds["仅同步检测"], 0, 100, state.settings.thresholds["仅同步检测"]) },
+        video: { ...state.settings.video, minWidth: clamp(video.minWidth, 1, 16384, state.settings.video.minWidth), minHeight: clamp(video.minHeight, 1, 16384, state.settings.video.minHeight) },
+        hdf5: {
+          ...prevHdf5,
+          robotProfile: hdf5.robotProfile !== undefined ? String(hdf5.robotProfile || "marvin").trim().toLowerCase() : prevHdf5.robotProfile,
+          overexposureRatioMax: clamp(hdf5.overexposureRatioMax, 0, 1, prevHdf5.overexposureRatioMax),
+          blurVarianceMin: optionalClamp(hdf5.blurVarianceMin, 0, 1000000, prevHdf5.blurVarianceMin),
+          jointVelocityMax: optionalClamp(hdf5.jointVelocityMax, 0, 1000000, prevHdf5.jointVelocityMax),
+          jointAccelerationMax: optionalClamp(hdf5.jointAccelerationMax, 0, 100000000, prevHdf5.jointAccelerationMax),
+          maxActionStateMae: optionalClamp(hdf5.maxActionStateMae, 0, 1000000, prevHdf5.maxActionStateMae),
+          requireJointMetadata: hdf5.requireJointMetadata !== undefined ? Boolean(hdf5.requireJointMetadata) : Boolean(prevHdf5.requireJointMetadata),
+          requireCalibration: hdf5.requireCalibration !== undefined ? Boolean(hdf5.requireCalibration) : Boolean(prevHdf5.requireCalibration),
+        },
+        issueWeights: { high: clamp(weights.high, 1, 100, state.settings.issueWeights.high), medium: clamp(weights.medium, 1, 100, state.settings.issueWeights.medium) },
+        compliance: {
+          requireComplianceGate: compliance.requireComplianceGate !== undefined ? Boolean(compliance.requireComplianceGate) : Boolean(prevCompliance.requireComplianceGate),
+          requirePrivacyScan: compliance.requirePrivacyScan !== undefined ? Boolean(compliance.requirePrivacyScan) : Boolean(prevCompliance.requirePrivacyScan),
+          requireSamplingGate: compliance.requireSamplingGate !== undefined ? Boolean(compliance.requireSamplingGate) : Boolean(prevCompliance.requireSamplingGate),
+          samplingRatio: clamp(compliance.samplingRatio, 0.05, 1, prevCompliance.samplingRatio),
+          samplingPassThreshold: clamp(compliance.samplingPassThreshold, 0.5, 1, prevCompliance.samplingPassThreshold),
+        },
+      };
+      audit(state, "更新质量门禁", "平台设置", `标准 ${state.settings.thresholds["标准质检"]} 分 · 视频 ${state.settings.video.minWidth}x${state.settings.video.minHeight} · 合规门禁 ${state.settings.compliance.requireComplianceGate ? "强制" : "提示"}`, currentUser.name); writeState(state); sendJson(res, 200, { ok: true, settings: state.settings }); return true;
     }
     if (pathname === "/api/storage/reconcile") {
       const report = reconcileStorage(state); audit(state, "运行存储一致性校验", "uploads", `引用 ${report.referencedFiles} · 缺失 ${report.missing.length} · 大小不一致 ${report.sizeMismatch.length} · 孤儿 ${report.orphan.length}`, currentUser.name); writeState(state); sendJson(res, 200, { ok: true, report }); return true;
@@ -3816,7 +4339,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/health") {
     ensureStorage();
     const summary = healthStateSummary || summarizeStateForHealth(readState()), auth = readAuth(), embodiedPlugin = findEmbodiedInvocation(), officialLerobot = inspectOfficialLerobotRuntime();
-    sendJson(res, 200, { ok: true, service: "embodied-teleoperation", version: SERVICE_VERSION, profile: "teleoperation", port, storage: "sqlite-wal-normalized-jobs", uploadMode: "resumable-chunks", importRollback: "resume-preserving-uploaded-files", serverDirectoryScan: "worker-thread-parallel-sha256", qualityManifestScan: "worker-thread", qcEvidenceCache: "sqlite-sha256-and-metadata", sourceCache: "episode-nvme-sha256-verified", sourceCacheMaxGb: Math.round(sourceCacheMaxBytes / 1024 ** 3), backgroundTasks: "resource-pools-coalesced-row-store", taskEventHistory: 200, storageReconcile: "enabled", qcEngine: "evidence-v3-embodied-sampled", embodiedPlugin: embodiedPlugin ? "available" : "missing", annotationUnit: "episode-auto-import-or-task-manual", annotationAutoImport: "annotations-jsonl-and-lerobot-metadata", importPresetDetection: "auto-with-manual-override", ingestionPolicy: "preset-specific-required-groups", hdf5ImportMode: "server-directory-episode-aggregation", hdf5SequencePreset: "matching-cable-frames-folder-as-episode", episodePreview: "on-demand-four-camera-h264-cache", episodeSignals: "state-action-numeric-v1", previewConcurrency: 1, previewMaxWidth: 480, previewCache: "work/previews/asset/fingerprint", lerobotEncoding: LEROBOT_ENCODING_ARGS.join(' '), qcPolicy: "after-all-registered-originals-uploaded", assetDeleteScopes: "selection-bundle-folder", pipelineProgress: "upload-clean-qc-preview-annotation-conversion", stateCompaction: "closed-issues-and-qc-result-samples", uploadSessionRetention: 100, assetPageSize: 300, stateHistoryLimitMax: 1000, deliveryUnit: "episode-with-views", deliveryFormat: TRAINING_DELIVERY_FORMAT, deliveryFormats: [TRAINING_DELIVERY_FORMAT, "MCAP JSON + original videos", "Zarr v2"], deliveryConversion: "hdf5-sequence-native-or-official-lerobot-v3-loaded-and-dataloader-verified", officialLerobotRuntime: officialLerobot.status, officialLerobotVersion: officialLerobot.version, officialLerobotExpectedVersion: officialLerobot.expectedVersion, officialLerobotVerificationRequired: true, manifestPolicy: "one-per-batch", pipelineTemplate: "V6", pipelineV5Enabled: false, pipelineNodes: V6_WORKFLOW_GROUPS.reduce((sum, group) => sum + group.nodes.length, 0), engineOperators: engineOperatorCatalog(embodiedPlugin).map(item => ({ id: item.id, status: item.status })), workflowStages: WORKFLOW_STAGES.map(item => item.id), issueClosure: "server-evidence-required", productionWorkflow: "task-asset-acceptance", authMode: "local", accessControl: "role-domain-and-owner-grants", setupRequired: auth.users.length === 0, accounts: auth.users.length, ...summary });
+    sendJson(res, 200, { ok: true, service: "embodied-teleoperation", version: SERVICE_VERSION, profile: "teleoperation", port, storage: "sqlite-wal-normalized-jobs", uploadMode: "resumable-chunks", importRollback: "resume-preserving-uploaded-files", serverDirectoryScan: "worker-thread-parallel-sha256", qualityManifestScan: "worker-thread", qcEvidenceCache: "sqlite-sha256-and-metadata-v2", sourceCache: "episode-nvme-sha256-verified", sourceCacheMaxGb: Math.round(sourceCacheMaxBytes / 1024 ** 3), backgroundTasks: "resource-pools-coalesced-row-store", taskEventHistory: 200, storageReconcile: "enabled", qcEngine: "evidence-v4-robot-profile-dynamics-image-quality", embodiedPlugin: embodiedPlugin ? "available" : "missing", annotationUnit: "episode-auto-import-or-task-manual", annotationAutoImport: "annotations-jsonl-and-lerobot-metadata", importPresetDetection: "auto-with-manual-override", ingestionPolicy: "preset-specific-required-groups", hdf5ImportMode: "server-directory-episode-aggregation", hdf5SequencePreset: "matching-cable-frames-folder-as-episode", episodePreview: "on-demand-four-camera-h264-cache", episodeSignals: "state-action-numeric-v1", previewConcurrency: 1, previewMaxWidth: 480, previewCache: "work/previews/asset/fingerprint", lerobotEncoding: LEROBOT_ENCODING_ARGS.join(' '), qcPolicy: "after-all-registered-originals-uploaded", assetDeleteScopes: "selection-bundle-folder", pipelineProgress: "upload-clean-qc-preview-annotation-conversion", stateCompaction: "closed-issues-and-qc-result-samples", uploadSessionRetention: 100, assetPageSize: 300, stateHistoryLimitMax: 1000, deliveryUnit: "episode-with-views", deliveryFormat: TRAINING_DELIVERY_FORMAT, deliveryFormats: [TRAINING_DELIVERY_FORMAT, "MCAP JSON + original videos", "Zarr v2"], deliveryConversion: "hdf5-sequence-native-or-official-lerobot-v3-loaded-and-dataloader-verified", officialLerobotRuntime: officialLerobot.status, officialLerobotVersion: officialLerobot.version, officialLerobotExpectedVersion: officialLerobot.expectedVersion, officialLerobotVerificationRequired: true, manifestPolicy: "one-per-batch", pipelineTemplate: "V6", pipelineV5Enabled: false, pipelineNodes: V6_WORKFLOW_GROUPS.reduce((sum, group) => sum + group.nodes.length, 0), engineOperators: engineOperatorCatalog(embodiedPlugin).map(item => ({ id: item.id, status: item.status })), workflowStages: WORKFLOW_STAGES.map(item => item.id), issueClosure: "server-evidence-required", productionWorkflow: "task-asset-acceptance", authMode: "local", accessControl: "role-domain-and-owner-grants", setupRequired: auth.users.length === 0, accounts: auth.users.length, ...summary });
     return;
   }
   if (await handleApi(req, res, pathname, url)) return;

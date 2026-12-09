@@ -1,6 +1,6 @@
 # 具身遥操数据处理平台
 
-本目录是从 `v3.7.0` 复制出的独立遥操处理产品线，当前补丁版本 `3.7.0-teleop.4`，默认端口 `4174`，迁移边界和数据迁移步骤见 [TELEOP_MIGRATION.md](TELEOP_MIGRATION.md)，性能基线与跨主机优化任务见 [性能优化交接](docs/PERFORMANCE_OPTIMIZATION.md)。
+本目录是从 `v3.7.0` 复制出的独立遥操处理产品线，当前补丁版本 `3.7.0-teleop.5`，默认端口 `4174`，迁移边界和数据迁移步骤见 [TELEOP_MIGRATION.md](TELEOP_MIGRATION.md)，性能基线与跨主机优化任务见 [性能优化交接](docs/PERFORMANCE_OPTIMIZATION.md)，增强质检与外部转换脚本对比见 [质检升级对比](docs/QC_UPGRADE_AND_EXTERNAL_CONVERTER_COMPARISON.md)。
 
 **具身遥操数据处理平台 · 遥控操作数据**
 

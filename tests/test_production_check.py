@@ -22,15 +22,15 @@ from verify_delivery import verify
 from test_delivery_convert import fixture, converter
 
 
-def encoded_image(root, name, codec, pix_fmt, frame_format):
+def encoded_image(root, name, codec, pix_fmt, frame_format, value=128, width=640, height=480):
     path = root / name
-    shape = (480, 640, 1) if frame_format == 'gray' else (480, 640, 3)
+    shape = (height, width, 1) if frame_format == 'gray' else (height, width, 3)
     with av.open(str(path), mode='w', format='image2') as output:
         stream = output.add_stream(codec, rate=1)
-        stream.width = 640
-        stream.height = 480
+        stream.width = width
+        stream.height = height
         stream.pix_fmt = pix_fmt
-        frame = av.VideoFrame.from_ndarray(np.full(shape, 128, dtype=np.uint8), format=frame_format)
+        frame = av.VideoFrame.from_ndarray(np.full(shape, value, dtype=np.uint8), format=frame_format)
         for packet in stream.encode(frame): output.mux(packet)
         for packet in stream.encode(): output.mux(packet)
     return path.read_bytes()
@@ -211,6 +211,56 @@ class ProductionChecks(unittest.TestCase):
             self.assertEqual(second['metrics']['cacheMisses'], 0)
             self.assertEqual(second['metrics']['rgbDecodedImages'], first['metrics']['rgbDecodedImages'])
             self.assertEqual(third['metrics']['cacheMisses'], 1)
+
+    def test_hdf5_sequence_uses_robot_profile_and_checks_dynamics_and_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rgb = encoded_image(root, 'frame.jpg', 'mjpeg', 'yuvj420p', 'rgb24')
+            depth = encoded_image(root, 'depth.png', 'png', 'gray', 'gray')
+            session = root / '68'
+            session.mkdir()
+            members = []
+            for index, timestamp in enumerate([0, 50, 100]):
+                path = write_hdf5_episode(session, f'{index}.hdf5', timestamp, rgb, depth)
+                with h5py.File(path, 'a') as hdf:
+                    action = np.arange(16, dtype=np.float32)
+                    action[0] = [0.0, 10.0, 40.0][index]
+                    state = action.copy(); state[0] -= 0.5
+                    hdf['master/joint_position'][...] = action
+                    hdf['puppet/joint_position'][...] = state
+                    hdf.attrs['robot_name'] = 'marvin'
+                    hdf['master/joint_position'].attrs['unit'] = 'rad'
+                    hdf['master/joint_position'].attrs['lower'] = np.full(16, -100, dtype=np.float32)
+                    upper = np.full(16, 100, dtype=np.float32); upper[0] = 5
+                    hdf['master/joint_position'].attrs['upper'] = upper
+                    hdf.create_group('calibration')
+                stat = path.stat()
+                members.append({'relativePath': path.name, 'path': str(path), 'size': stat.st_size, 'mtimeMs': stat.st_mtime_ns // 1_000_000, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+            report = inspect({'assets': [{'id': 'sequence', 'bundleId': 'B', 'relativePath': '68', 'path': str(session), 'role': 'trajectory', 'members': members}], 'settings': {'hdf5': {'robotProfile': 'marvin', 'jointVelocityMax': 100, 'jointAccelerationMax': 1000, 'maxActionStateMae': 0.02, 'minWidth': 640, 'minHeight': 480}}})
+            result = report['files'][0]['hdf5']
+            self.assertEqual(result['robotProfileSummary']['name'], 'marvin')
+            self.assertEqual(result['robotProfileSummary']['jointCount'], 16)
+            self.assertTrue(result['robotProfileSummary']['metadataComplete'])
+            self.assertTrue(result['jointDynamics']['available'])
+            self.assertGreater(result['jointDynamics']['actionStateMae'], 0.02)
+            codes = {issue['code'] for issue in result['issues']}
+            self.assertIn('joint_limit', codes)
+            self.assertIn('action_state_tracking', codes)
+            self.assertIn('joint_velocity_spike', codes)
+            self.assertIn('joint_acceleration_spike', codes)
+            json.dumps(report, allow_nan=False)
+
+    def test_hdf5_overexposure_is_reported_as_medium_quality_issue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bright = encoded_image(root, 'bright.jpg', 'mjpeg', 'yuvj420p', 'rgb24', value=255)
+            depth = encoded_image(root, 'depth.png', 'png', 'gray', 'gray')
+            path = write_hdf5_episode(root, '0.hdf5', 0, bright, depth)
+            members = [{'relativePath': path.name, 'path': str(path)}]
+            report = inspect({'assets': [{'id': 'sequence', 'bundleId': 'B', 'relativePath': '0', 'path': str(root), 'role': 'trajectory', 'members': members}]})
+            result = report['files'][0]['hdf5']
+            self.assertIn('overexposed_image', {issue['code'] for issue in result['issues']})
+            self.assertGreater(result['metrics']['rgbOverexposureRatioMax'], 0.5)
 
     def test_hdf5_source_hash_mismatch_is_blocking(self):
         with tempfile.TemporaryDirectory() as directory:

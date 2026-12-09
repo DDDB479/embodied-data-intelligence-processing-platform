@@ -39,8 +39,8 @@ test('background progress is coalesced and preview encoding uses fast validation
   assert.match(official, /ThreadPoolExecutor/);
   assert.match(verifier, /ThreadPoolExecutor/);
   assert.match(server, /'--max-width', '480', '--crf', '30'/);
-  assert.match(server, /3\.7\.0-teleop\.4/);
-  assert.match(index, /extensions\.js\?v=20261209-v82/);
+  assert.match(server, /3\.7\.0-teleop\.5/);
+  assert.match(index, /extensions\.js\?v=20261209-v83/);
 });
 
 test('cross-host optimization handoff defines remaining work and acceptance gates', () => {

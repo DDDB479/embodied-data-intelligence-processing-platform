@@ -4,3 +4,5 @@ numpy>=1.24
 mcap>=1.1,<2
 zarr>=2.18,<3
 av>=12,<17
+Pillow>=10
+opencv-python-headless>=4.10,<5
