@@ -4,10 +4,63 @@ import hashlib
 import io
 import json
 import math
+import os
 import statistics
 import sys
 from pathlib import Path
 from lerobot_schema_check import check_file
+
+CACHE_FORMAT = 'production-evidence-v3'
+TOOL_FINGERPRINT = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+def stream_sha256(path, chunk_size=1024 * 1024):
+    """Hash a file without loading it into memory; keeps large HDF5/MP4 runs flat."""
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(chunk_size), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _cache_key(options, file_sha256, scope='', expected_sha256=None):
+    payload = ':'.join([CACHE_FORMAT, TOOL_FINGERPRINT, scope, str(expected_sha256 or ''), json.dumps(options, sort_keys=True, ensure_ascii=True, default=str), file_sha256])
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _cache_read(cache_dir, key):
+    if not cache_dir:
+        return None
+    target = Path(cache_dir) / key[:2] / f'{key}.json'
+    try:
+        return json.loads(target.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+
+
+def _cache_write(cache_dir, key, report):
+    if not cache_dir:
+        return
+    try:
+        target = Path(cache_dir) / key[:2] / f'{key}.json'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_suffix('.tmp')
+        temporary.write_text(json.dumps(report, ensure_ascii=True), encoding='utf-8')
+        os.replace(temporary, target)
+    except Exception:
+        pass
+
+
+def cached_check(cache_dir, options, file_sha256, compute, scope='', expected_sha256=None):
+    """Reuse a report only when tool code, settings and file content are identical."""
+    key = _cache_key(options, file_sha256, scope, expected_sha256) if cache_dir and file_sha256 else None
+    hit = _cache_read(cache_dir, key) if key else None
+    if hit is not None:
+        return hit
+    report = compute()
+    if key:
+        _cache_write(cache_dir, key, report)
+    return report
 
 
 HDF5_PROFILE = 'teleop-hdf5-v1'
@@ -141,17 +194,16 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
         metrics['depthZeroRatioMax'] = max(zero_ratios)
 
 
-def check_hdf5(path, options, expected_sha256=None):
+def check_hdf5(path, options, expected_sha256=None, actual_sha256=None):
     import h5py
     import numpy as np
     path = Path(path)
     issues, limitations, datasets = [], [], {}
     metrics = {'nonFiniteValues': 0, 'constantDatasets': [], 'optionalConstantDatasets': [], 'sampleCount': 0}
-    source_bytes = path.read_bytes() if expected_sha256 else None
-    source_sha256 = hashlib.sha256(source_bytes).hexdigest() if source_bytes is not None else None
+    source_sha256 = actual_sha256 or (stream_sha256(path) if expected_sha256 else None)
     hash_issue = hdf5_issue('source_sha256', '源 HDF5 SHA-256 与导入清单不一致', field='sha256', actual=source_sha256, expected=expected_sha256) if expected_sha256 and source_sha256 != expected_sha256 else None
     try:
-        handle = h5py.File(io.BytesIO(source_bytes) if source_bytes is not None else path, 'r')
+        handle = h5py.File(str(path), 'r')
     except Exception as error:
         issue = hdf5_issue('hdf5_open', f'HDF5 无法打开：{error}')
         return {'status': 'invalid', 'profile': HDF5_PROFILE, 'issues': [issue, *([hash_issue] if hash_issue else [])], 'limitations': [], 'metrics': metrics, 'datasets': {}, 'timestamps': [], 'sourceSha256': source_sha256}
@@ -235,8 +287,7 @@ def check_hdf5(path, options, expected_sha256=None):
         }
 
 
-def check_hdf5_sequence(members, options, asset_id=None):
-    reports = []
+def aggregate_hdf5_members(members, reports, options, asset_id=None):
     timestamps = []
     issues = []
     limitations = []
@@ -249,8 +300,7 @@ def check_hdf5_sequence(members, options, asset_id=None):
     }
     failed_files = []
     for member_index, member in enumerate(members):
-        report = check_hdf5(Path(member['path']), options, member.get('sha256'))
-        reports.append(report)
+        report = reports[member_index]
         timestamps.extend(report.get('timestamps') or [])
         metrics['sampleCount'] += int(report.get('metrics', {}).get('sampleCount', 0))
         metrics['nonFiniteValues'] += int(report.get('metrics', {}).get('nonFiniteValues', 0))
@@ -264,8 +314,6 @@ def check_hdf5_sequence(members, options, asset_id=None):
             failed_files.append({'relativePath': member.get('relativePath'), 'status': report.get('status')})
         for issue in report.get('issues') or []:
             issues.append({**issue, 'file': member.get('relativePath')})
-        if (member_index + 1) % 25 == 0 or member_index + 1 == len(members):
-            print('PROGRESS ' + json.dumps({'assetId': asset_id, 'completed': member_index + 1, 'total': len(members)}), file=sys.stderr, flush=True)
 
     unique_issues = []
     seen = set()
@@ -317,6 +365,13 @@ def check_hdf5_sequence(members, options, asset_id=None):
         'datasets': datasets, 'timestamps': timestamps, 'sequence': sequence,
         'failedFiles': failed_files[:100], 'failedFileCount': len(failed_files),
     }
+
+
+def check_hdf5_sequence(members, options, asset_id=None):
+    reports = [check_hdf5(Path(member['path']), options, member.get('sha256')) for member in members]
+    if members:
+        print('PROGRESS ' + json.dumps({'assetId': asset_id, 'completed': len(members), 'total': len(members)}), file=sys.stderr, flush=True)
+    return aggregate_hdf5_members(members, reports, options, asset_id)
 
 
 def umi_issue(code, message, severity='高', field=None, actual=None, expected=None):
@@ -488,8 +543,102 @@ def enrich_hdf5_sequences(assets, reports, options):
             reports[item['assetId']]['hdf5']['sequence'] = summary
 
 
-def inspect(manifest):
+def _structure_from_hdf5(report):
+    return {
+        'status': 'not_supported' if report.get('status') == 'not_supported' else 'verified',
+        'profile': report.get('profile'),
+        'recordCount': report.get('metrics', {}).get('sampleCount', 0),
+        'issues': [item['message'] for item in report.get('issues', [])],
+    }
+
+
+def _json_structure(path, extension):
+    fields, count = set(), 0
+    with Path(path).open(encoding='utf-8-sig') as stream:
+        if extension == '.jsonl':
+            for line in stream:
+                if not line.strip():
+                    continue
+                value = json.loads(line)
+                if not isinstance(value, dict):
+                    raise ValueError('JSONL 每行必须是对象')
+                fields.update(value.keys())
+                count += 1
+            if not count:
+                raise ValueError('JSONL 没有记录')
+        else:
+            value = json.load(stream)
+            if not isinstance(value, (dict, list)):
+                raise ValueError('JSON 根节点必须是对象或数组')
+            count = len(value) if isinstance(value, list) else 1
+            for record in value if isinstance(value, list) else [value]:
+                if isinstance(record, dict):
+                    fields.update(record.keys())
+    return {"status": "verified", "fields": sorted(fields), "recordCount": count}
+
+
+def _single_report(task, options, actual_sha256):
+    path = Path(task['path'])
+    relative = str(task['relativePath'])
+    extension = Path(relative).suffix.lower()
+    metadata = task.get('info') or {}
+    role = task.get('role')
+    entry = {}
+    if role == 'trajectory' and extension in ('.h5', '.hdf5'):
+        entry['hdf5'] = check_hdf5(path, options.get('hdf5', options), task.get('expectedSha256'), actual_sha256)
+        entry['structure'] = _structure_from_hdf5(entry['hdf5'])
+    elif role == 'trajectory' and extension == '.parquet':
+        entry['schema'] = check_file(path, metadata.get('features'), metadata.get('fps'))
+    elif extension in ('.mp4', '.mov', '.webm', '.avi'):
+        entry['media'] = check_video(path, options)
+    elif extension in ('.json', '.jsonl'):
+        entry['structure'] = _json_structure(path, extension)
+    else:
+        entry['structure'] = {"status": "not_supported", "issues": ["该格式没有配置完整解析器，需接入解析器后复检"]}
+    return entry
+
+
+def _run_task(task):
+    try:
+        options = task['options']
+        if task['kind'] == 'umi':
+            umi = check_umi_session(task['asset']['umi'], options)
+            return {'taskIndex': task['index'], 'assetId': task['assetId'], 'sourceSha256': None, 'report': {'umi': umi, 'structure': {
+                'status': 'not_supported' if umi.get('status') == 'not_supported' else 'verified',
+                'profile': umi.get('profile'), 'recordCount': umi.get('metrics', {}).get('cameraFrames', 0),
+                'issues': [item['message'] for item in umi.get('issues', [])],
+            }}}
+        path = Path(task['path'])
+        actual_sha256 = stream_sha256(path)
+        if task['kind'] == 'member':
+            report = cached_check(task.get('cacheDir'), options.get('hdf5', options), actual_sha256,
+                                  lambda: check_hdf5(path, options.get('hdf5', options), task.get('expectedSha256'), actual_sha256),
+                                  scope='member', expected_sha256=task.get('expectedSha256'))
+        else:
+            report = cached_check(task.get('cacheDir'), options, actual_sha256,
+                                  lambda: _single_report(task, options, actual_sha256),
+                                  scope='single:' + str(task.get('role') or ''), expected_sha256=task.get('expectedSha256'))
+        return {'taskIndex': task['index'], 'assetId': task['assetId'], 'sourceSha256': actual_sha256, 'report': report}
+    except Exception as error:
+        return {'taskIndex': task['index'], 'assetId': task.get('assetId'), 'error': str(error)}
+
+
+def _execute_tasks(tasks, jobs, on_result):
+    if jobs <= 1:
+        for task in tasks:
+            on_result(_run_task(task))
+        return
+    import concurrent.futures
+    with concurrent.futures.ProcessPoolExecutor(max_workers=jobs) as pool:
+        futures = [pool.submit(_run_task, task) for task in tasks]
+        for future in concurrent.futures.as_completed(futures):
+            on_result(future.result())
+
+
+def inspect(manifest, jobs=None, cache_dir=None):
     assets, options = manifest['assets'], manifest.get('settings', {})
+    jobs = max(1, int(jobs or manifest.get('jobs') or 1))
+    cache_dir = cache_dir or manifest.get('cacheDir')
     info = {}
     for asset in assets:
         if asset.get('role') == 'meta' and Path(asset['relativePath']).name == 'info.json':
@@ -497,54 +646,58 @@ def inspect(manifest):
                 info[asset.get('bundleId')] = json.loads(Path(asset['path']).read_text(encoding='utf-8-sig'))
             except Exception:
                 pass  # The corresponding metadata result below records the parse failure.
-    results = []
+    tasks, groups = [], []
+
+    def add_task(task):
+        task['index'] = len(tasks)
+        tasks.append(task)
+        return task['index']
+
     for asset in assets:
+        group = {'asset': asset, 'kind': 'single', 'tasks': []}
+        if asset.get('umi'):
+            group['kind'] = 'umi'
+            group['tasks'].append(add_task({'kind': 'umi', 'assetId': asset['id'], 'asset': asset, 'options': options, 'cacheDir': cache_dir}))
+        elif asset.get('role') == 'trajectory' and asset.get('members'):
+            group['kind'] = 'sequence'
+            for member_index, member in enumerate(asset['members']):
+                group['tasks'].append(add_task({'kind': 'member', 'assetId': asset['id'], 'memberIndex': member_index,
+                                                'path': member['path'], 'relativePath': member.get('relativePath') or asset.get('relativePath'),
+                                                'expectedSha256': member.get('sha256'), 'options': options, 'cacheDir': cache_dir}))
+        else:
+            group['tasks'].append(add_task({'kind': 'single', 'assetId': asset['id'], 'path': asset['path'], 'relativePath': asset['relativePath'],
+                                            'role': asset.get('role'), 'expectedSha256': asset.get('sha256'),
+                                            'info': info.get(asset.get('bundleId'), {}), 'options': options, 'cacheDir': cache_dir}))
+        groups.append(group)
+
+    totals = {}
+    for group in groups:
+        totals[group['asset']['id']] = len(group['tasks'])
+    outputs, completed = {}, {}
+
+    def on_result(result):
+        outputs[result['taskIndex']] = result
+        asset_id = result.get('assetId')
+        completed[asset_id] = completed.get(asset_id, 0) + 1
+        total = totals.get(asset_id, 1)
+        if total > 1 and (completed[asset_id] % 25 == 0 or completed[asset_id] == total):
+            print('PROGRESS ' + json.dumps({'assetId': asset_id, 'completed': completed[asset_id], 'total': total}), file=sys.stderr, flush=True)
+
+    _execute_tasks(tasks, jobs, on_result)
+
+    results = []
+    for group in groups:
+        asset = group['asset']
+        entries = [outputs[index] for index in group['tasks']]
         result = {"id": asset['id'], "relativePath": asset['relativePath']}
-        try:
-            path = Path(asset['path'])
-            extension = Path(asset['relativePath']).suffix.lower()
-            metadata = info.get(asset.get('bundleId'), {})
-            if asset.get('umi'):
-                result['umi'] = check_umi_session(asset['umi'], options)
-                result['structure'] = {
-                    'status': 'not_supported' if result['umi']['status'] == 'not_supported' else 'verified',
-                    'profile': result['umi'].get('profile'), 'recordCount': result['umi'].get('metrics', {}).get('cameraFrames', 0),
-                    'issues': [item['message'] for item in result['umi'].get('issues', [])],
-                }
-            elif asset.get('role') == 'trajectory' and asset.get('members'):
-                result['hdf5'] = check_hdf5_sequence(asset['members'], options.get('hdf5', options), asset.get('id'))
-                structure_status = 'not_supported' if result['hdf5']['status'] == 'not_supported' else 'verified'
-                result['structure'] = {'status': structure_status, 'profile': result['hdf5'].get('profile'), 'recordCount': result['hdf5']['metrics'].get('sampleCount', 0), 'issues': [item['message'] for item in result['hdf5'].get('issues', [])]}
-            elif asset.get('role') == 'trajectory' and extension in ('.h5', '.hdf5'):
-                result['hdf5'] = check_hdf5(path, options.get('hdf5', options))
-                structure_status = 'not_supported' if result['hdf5']['status'] == 'not_supported' else 'verified'
-                result['structure'] = {'status': structure_status, 'profile': result['hdf5'].get('profile'), 'recordCount': result['hdf5']['metrics'].get('sampleCount', 0), 'issues': [item['message'] for item in result['hdf5'].get('issues', [])]}
-            elif asset.get('role') == 'trajectory' and extension == '.parquet':
-                result['schema'] = check_file(path, metadata.get('features'), metadata.get('fps'))
-            elif extension in ('.mp4', '.mov', '.webm', '.avi'):
-                result['media'] = check_video(path, options)
-            elif extension in ('.json', '.jsonl'):
-                fields, count = set(), 0
-                with path.open(encoding='utf-8-sig') as stream:
-                    if extension == '.jsonl':
-                        for line in stream:
-                            if not line.strip(): continue
-                            value = json.loads(line)
-                            if not isinstance(value, dict): raise ValueError('JSONL 每行必须是对象')
-                            fields.update(value.keys())
-                            count += 1
-                        if not count: raise ValueError('JSONL 没有记录')
-                    else:
-                        value = json.load(stream)
-                        if not isinstance(value, (dict, list)): raise ValueError('JSON 根节点必须是对象或数组')
-                        count = len(value) if isinstance(value, list) else 1
-                        for record in value if isinstance(value, list) else [value]:
-                            if isinstance(record, dict): fields.update(record.keys())
-                result['structure'] = {"status": "verified", "fields": sorted(fields), "recordCount": count}
-            else:
-                result['structure'] = {"status": "not_supported", "issues": ["该格式没有配置完整解析器，需接入解析器后复检"]}
-        except Exception as error:
-            result['error'] = str(error)
+        error = next((entry.get('error') for entry in entries if entry.get('error')), None)
+        if error:
+            result['error'] = error
+        elif group['kind'] == 'sequence':
+            result['hdf5'] = aggregate_hdf5_members(asset['members'], [entry['report'] for entry in entries], options.get('hdf5', options), asset.get('id'))
+            result['structure'] = _structure_from_hdf5(result['hdf5'])
+        else:
+            result.update(entries[0]['report'])
         results.append(result)
     # Match by declared bundle, Episode stem and view; never assume a camera count.
     by_id = {item['id']: item for item in results}
@@ -570,9 +723,14 @@ def inspect(manifest):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--manifest', required=True)
+    parser.add_argument('--jobs', type=int, default=0, help='Parallel workers; 0 keeps the manifest/default single-process path')
+    parser.add_argument('--cache-dir', default='', help='Content-addressed report cache directory')
+    parser.add_argument('--no-cache', action='store_true')
     args = parser.parse_args()
     try:
-        print(json.dumps(inspect(json.loads(Path(args.manifest).read_text(encoding='utf-8'))), ensure_ascii=True, allow_nan=False))
+        manifest = json.loads(Path(args.manifest).read_text(encoding='utf-8'))
+        cache_dir = '' if args.no_cache else args.cache_dir
+        print(json.dumps(inspect(manifest, jobs=args.jobs or None, cache_dir=cache_dir or None), ensure_ascii=True, allow_nan=False))
     except Exception as error:
         print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=True))
         raise SystemExit(1)

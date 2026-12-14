@@ -174,6 +174,45 @@ const stateFile = path.join(workDir, "server-state.json");
 const authFile = path.join(workDir, "auth.json");
 const MAX_UPLOAD = 20 * 1024 * 1024 * 1024;
 const SAMPLE_LIMIT = 5 * 1024 * 1024;
+// Quality control decodes every Episode in a child Python process. Give it one
+// worker per couple of cores so a large batch uses the machine instead of a
+// single core; QC_JOBS pins the value and QC_CACHE=off disables the reuse cache.
+const qcJobs = (() => {
+  const override = Number(process.env.QC_JOBS);
+  if (Number.isInteger(override) && override > 0) return Math.min(16, override);
+  const parallelism = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
+  return Math.max(1, Math.min(8, Math.floor(parallelism / 2)));
+})();
+const qcCacheDir = process.env.QC_CACHE === "off" ? "" : path.join(workDir, ".qc-cache");
+const QC_CACHE_LIMIT = 1024 * 1024 * 1024;
+// Cached evidence is keyed by file content, so it is safe to evict the oldest
+// entries once the directory passes its budget; a later run simply recomputes.
+function pruneQcCache() {
+  if (!qcCacheDir || !fs.existsSync(qcCacheDir)) return;
+  try {
+    const files = [];
+    const walk = dir => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full); else files.push({ full, stat: fs.statSync(full) });
+      }
+    };
+    walk(qcCacheDir);
+    let total = files.reduce((sum, item) => sum + item.stat.size, 0);
+    if (total <= QC_CACHE_LIMIT) return;
+    files.sort((a, b) => a.stat.mtimeMs - b.stat.mtimeMs);
+    let removed = 0;
+    for (const item of files) {
+      if (total <= QC_CACHE_LIMIT) break;
+      total -= item.stat.size;
+      fs.rmSync(item.full, { force: true });
+      removed += 1;
+    }
+    if (removed) console.log(`质检证据缓存超过 1GB，已清理 ${removed} 份最旧缓存`);
+  } catch (error) {
+    console.warn(`质检证据缓存清理失败：${error.message}`);
+  }
+}
 const DATA_TYPES = ["UMI", "EGO", "遥操"];
 const WORKFLOW_STAGES = [
   { id: "import", name: "上传 / 导入", description: "登记数据包、识别 meta / trajectory / media 并写入服务端" },
@@ -867,8 +906,8 @@ async function inspectProductionAssets(state, ids, progress = () => {}) {
     const frameTotals = new Map(prepared.frames.map(item => [item.id, Number(item.count || 1)])), priorFrames = new Map();
     let cumulativeFrames = 0;
     for (const frame of prepared.frames) { priorFrames.set(frame.id, cumulativeFrames); cumulativeFrames += Number(frame.count || 1); }
-    progress({ completed: 0, total: selectedFrames, message: `源文件清单已完成，开始逐帧解码和解析 ${selected.length} 个 Episode / ${selectedFrames} 帧` });
-    const { stdout } = await runCommandWithProgress(python, [path.join(root, 'tools', 'production_check.py'), '--manifest', manifest], {
+    progress({ completed: 0, total: selectedFrames, message: `源文件清单已完成，开始并行解析 ${selected.length} 个 Episode / ${selectedFrames} 帧（${qcJobs} 个工作进程）` });
+    const { stdout } = await runCommandWithProgress(python, [path.join(root, 'tools', 'production_check.py'), '--manifest', manifest, '--jobs', String(qcJobs), ...(qcCacheDir ? ['--cache-dir', qcCacheDir] : [])], {
       timeout: 1800000, maxBuffer: 32 * 1024 * 1024,
       onProgress: item => {
         if (!item?.assetId || !frameTotals.has(item.assetId)) return;
@@ -884,7 +923,7 @@ async function inspectProductionAssets(state, ids, progress = () => {}) {
       const checkedAt = new Date().toISOString();
       const mediaReview = asset.inspection?.production?.mediaReview;
       const preparedFingerprint = prepared.fingerprints[asset.id];
-      const actualHash = preparedFingerprint || await backupTools.digest(path.join(uploadDir, asset.serverFile.storedName));
+      const actualHash = preparedFingerprint || result.sourceSha256 || await backupTools.digest(path.join(uploadDir, asset.serverFile.storedName));
       asset.inspection = { ...(asset.inspection || {}), production: { ...result, ...(actualHash !== asset.serverFile.sha256 ? {error:'源文件指纹已变化，请恢复原文件或重新导入该 Episode'} : {}), checkedAt, sha256: asset.serverFile.sha256, sourceFingerprint: actualHash, ...(mediaReview?.sha256 === actualHash ? { mediaReview } : {}) } };
       if (result.schema) asset.inspection.lerobotSchema = { ...result.schema, checkedAt, parser: 'pyarrow' };
       if (result.schema) asset.serverFile.deepCheck = { status: 'verified', detail: '已由 PyArrow 读取 Parquet 容器与内部列', checkedAt };
@@ -3741,6 +3780,7 @@ async function handleApi(req, res, pathname, url) {
 }
 
 ensureStorage();
+pruneQcCache();
 resumableUploads = new ResumableUploads(getStore());
 const startupState = readState();
 healthStateSummary = summarizeStateForHealth(startupState);
@@ -3771,7 +3811,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/health") {
     ensureStorage();
     const summary = healthStateSummary || summarizeStateForHealth(readState()), auth = readAuth(), embodiedPlugin = findEmbodiedInvocation(), officialLerobot = inspectOfficialLerobotRuntime();
-    sendJson(res, 200, { ok: true, service: "embodied-data-quality", version: SERVICE_VERSION, port, storage: "sqlite-wal", uploadMode: "resumable-chunks", importRollback: "resume-preserving-uploaded-files", serverDirectoryScan: "worker-thread", qualityManifestScan: "worker-thread", backgroundTasks: "durable-single-worker", storageReconcile: "enabled", qcEngine: "evidence-v3-embodied", embodiedPlugin: embodiedPlugin ? "available" : "missing", annotationUnit: "episode-auto-import-or-task-manual", annotationAutoImport: "annotations-jsonl-and-lerobot-metadata", importPresetDetection: "auto-with-manual-override", ingestionPolicy: "preset-specific-required-groups", hdf5ImportMode: "server-directory-episode-aggregation", hdf5SequencePreset: "matching-cable-frames-folder-as-episode", episodePreview: "on-demand-four-camera-h264-cache", episodeSignals: "state-action-numeric-v1", previewConcurrency: 1, previewMaxWidth: 640, previewCache: "work/previews/asset/fingerprint", qcPolicy: "after-all-registered-originals-uploaded", assetDeleteScopes: "selection-bundle-folder", pipelineProgress: "upload-clean-qc-preview-annotation-conversion", stateCompaction: "closed-issues-and-qc-result-samples", uploadSessionRetention: 100, assetPageSize: 300, deliveryUnit: "episode-with-views", deliveryFormat: TRAINING_DELIVERY_FORMAT, deliveryFormats: [TRAINING_DELIVERY_FORMAT, "MCAP JSON + original videos", "Zarr v2"], deliveryConversion: "hdf5-sequence-native-or-official-lerobot-v3-loaded-and-dataloader-verified", officialLerobotRuntime: officialLerobot.status, officialLerobotVersion: officialLerobot.version, officialLerobotExpectedVersion: officialLerobot.expectedVersion, officialLerobotVerificationRequired: true, manifestPolicy: "one-per-batch", pipelineTemplate: "V6", pipelineV5Enabled: false, pipelineNodes: V6_WORKFLOW_GROUPS.reduce((sum, group) => sum + group.nodes.length, 0), engineOperators: engineOperatorCatalog(embodiedPlugin).map(item => ({ id: item.id, status: item.status })), workflowStages: WORKFLOW_STAGES.map(item => item.id), issueClosure: "server-evidence-required", productionWorkflow: "task-asset-acceptance", authMode: "local", accessControl: "role-domain-and-owner-grants", setupRequired: auth.users.length === 0, accounts: auth.users.length, ...summary });
+    sendJson(res, 200, { ok: true, service: "embodied-data-quality", version: SERVICE_VERSION, port, storage: "sqlite-wal", uploadMode: "resumable-chunks", importRollback: "resume-preserving-uploaded-files", serverDirectoryScan: "worker-thread", qualityManifestScan: "worker-thread", backgroundTasks: "durable-single-worker", storageReconcile: "enabled", qcEngine: "evidence-v3-embodied", qcJobs: qcJobs, qcCache: qcCacheDir ? "enabled" : "disabled", embodiedPlugin: embodiedPlugin ? "available" : "missing", annotationUnit: "episode-auto-import-or-task-manual", annotationAutoImport: "annotations-jsonl-and-lerobot-metadata", importPresetDetection: "auto-with-manual-override", ingestionPolicy: "preset-specific-required-groups", hdf5ImportMode: "server-directory-episode-aggregation", hdf5SequencePreset: "matching-cable-frames-folder-as-episode", episodePreview: "on-demand-four-camera-h264-cache", episodeSignals: "state-action-numeric-v1", previewConcurrency: 1, previewMaxWidth: 640, previewCache: "work/previews/asset/fingerprint", qcPolicy: "after-all-registered-originals-uploaded", assetDeleteScopes: "selection-bundle-folder", pipelineProgress: "upload-clean-qc-preview-annotation-conversion", stateCompaction: "closed-issues-and-qc-result-samples", uploadSessionRetention: 100, assetPageSize: 300, deliveryUnit: "episode-with-views", deliveryFormat: TRAINING_DELIVERY_FORMAT, deliveryFormats: [TRAINING_DELIVERY_FORMAT, "MCAP JSON + original videos", "Zarr v2"], deliveryConversion: "hdf5-sequence-native-or-official-lerobot-v3-loaded-and-dataloader-verified", officialLerobotRuntime: officialLerobot.status, officialLerobotVersion: officialLerobot.version, officialLerobotExpectedVersion: officialLerobot.expectedVersion, officialLerobotVerificationRequired: true, manifestPolicy: "one-per-batch", pipelineTemplate: "V6", pipelineV5Enabled: false, pipelineNodes: V6_WORKFLOW_GROUPS.reduce((sum, group) => sum + group.nodes.length, 0), engineOperators: engineOperatorCatalog(embodiedPlugin).map(item => ({ id: item.id, status: item.status })), workflowStages: WORKFLOW_STAGES.map(item => item.id), issueClosure: "server-evidence-required", productionWorkflow: "task-asset-acceptance", authMode: "local", accessControl: "role-domain-and-owner-grants", setupRequired: auth.users.length === 0, accounts: auth.users.length, ...summary });
     return;
   }
   if (await handleApi(req, res, pathname, url)) return;

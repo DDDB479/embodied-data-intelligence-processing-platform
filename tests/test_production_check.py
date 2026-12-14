@@ -1,6 +1,7 @@
 import json
 import hashlib
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -238,6 +239,64 @@ class ProductionChecks(unittest.TestCase):
                     output.writestr(entry.filename, data)
             with self.assertRaisesRegex(ValueError, '哈希'):
                 verify(damaged, 'mcap')
+
+
+    def test_parallel_inspection_matches_single_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rgb = encoded_image(root, 'frame.jpg', 'mjpeg', 'yuvj420p', 'rgb24')
+            depth = encoded_image(root, 'frame.png', 'png', 'gray', 'gray')
+            session = root / '68'
+            session.mkdir()
+            assets = []
+            for index in range(3):
+                path = write_hdf5_episode(session, f'{index:06d}.hdf5', index * 50, rgb, depth)
+                assets.append({'id': f'seq-{index}', 'bundleId': 'B', 'relativePath': f'68/{index:06d}.hdf5', 'path': str(path), 'role': 'trajectory', 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+            members = [{'relativePath': path.name, 'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()} for path in sorted(session.glob('*.hdf5'))]
+            assets.append({'id': 'episode', 'bundleId': 'B', 'relativePath': '68', 'path': str(session), 'role': 'trajectory', 'members': members})
+            manifest = {'assets': assets, 'settings': {'hdf5': {'gapAbsoluteMs': 100, 'minWidth': 640, 'minHeight': 480}}}
+            sequential = inspect(manifest, jobs=1)
+            parallel = inspect(manifest, jobs=3)
+            self.assertEqual(json.dumps(sequential, sort_keys=True, allow_nan=False), json.dumps(parallel, sort_keys=True, allow_nan=False))
+
+    def test_cache_reuses_reports_and_invalidates_on_content_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / 'cache'
+            rgb = encoded_image(root, 'frame.jpg', 'mjpeg', 'yuvj420p', 'rgb24')
+            depth = encoded_image(root, 'frame.png', 'png', 'gray', 'gray')
+            path = write_hdf5_episode(root, 'frame.hdf5', 0, rgb, depth)
+            asset = {'id': 'A', 'bundleId': 'B', 'relativePath': 'frame.hdf5', 'path': str(path), 'role': 'trajectory', 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+            manifest = {'assets': [asset], 'settings': {'hdf5': {'minWidth': 640, 'minHeight': 480}}}
+            first = inspect(manifest, jobs=1, cache_dir=cache)
+            cached = sorted(cache.rglob('*.json'))
+            self.assertEqual(len(cached), 1)
+            second = inspect(manifest, jobs=1, cache_dir=cache)
+            self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
+            self.assertEqual(len(sorted(cache.rglob('*.json'))), 1)
+            # Different settings must not reuse the previous report.
+            changed = inspect({**manifest, 'settings': {'hdf5': {'minWidth': 320, 'minHeight': 240}}}, jobs=1, cache_dir=cache)
+            self.assertEqual(len(sorted(cache.rglob('*.json'))), 2)
+            self.assertEqual(changed['files'][0]['hdf5']['status'], first['files'][0]['hdf5']['status'])
+            # New bytes under the same path invalidate the entry instead of reusing stale evidence.
+            os.remove(path)
+            write_hdf5_episode(root, 'frame.hdf5', 500, rgb, depth)
+            rebuilt = inspect({**manifest, 'assets': [{**asset, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}]}, jobs=1, cache_dir=cache)
+            self.assertEqual(len(sorted(cache.rglob('*.json'))), 3)
+            self.assertNotEqual(rebuilt['files'][0]['hdf5']['timestamps'], first['files'][0]['hdf5']['timestamps'])
+
+    def test_cached_report_is_dropped_when_expected_hash_no_longer_matches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / 'cache'
+            rgb = encoded_image(root, 'frame.jpg', 'mjpeg', 'yuvj420p', 'rgb24')
+            depth = encoded_image(root, 'frame.png', 'png', 'gray', 'gray')
+            path = write_hdf5_episode(root, 'frame.hdf5', 0, rgb, depth)
+            manifest = {'assets': [{'id': 'A', 'bundleId': 'B', 'relativePath': 'frame.hdf5', 'path': str(path), 'role': 'trajectory', 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}], 'settings': {}}
+            inspect(manifest, jobs=1, cache_dir=cache)
+            tampered = inspect({**manifest, 'assets': [{**manifest['assets'][0], 'sha256': '0' * 64}]}, jobs=1, cache_dir=cache)
+            self.assertEqual(tampered['files'][0]['hdf5']['status'], 'invalid')
+            self.assertTrue(any(item['code'] == 'source_sha256' for item in tampered['files'][0]['hdf5']['issues']))
 
 
 if __name__ == '__main__':

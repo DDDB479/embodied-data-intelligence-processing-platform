@@ -239,6 +239,10 @@ UMI 质检会核对 RGB 帧数与视频解码帧数、相机/VIVE/夹爪采样�
 
 “解析器缺失”或“质检能力未覆盖”会标记为待质检阻塞，不会扣减数据分或生成数据缺陷。HDF5 未提供关节单位、相机标定等元数据时，平台会记录质检限制，不会把未验证项伪造成 100 分。
 
+质检默认按机器核数并行：服务端以 `min(8, 可用核心数 / 2)` 个进程运行 `tools/production_check.py --jobs`，批量 Episode 不再只占一个核；可用 `QC_JOBS=4` 固定并发、`QC_JOBS=1` 回到单进程。每份源文件按“文件内容哈希 + 当前规则参数 + 质检工具版本”写入 `work/.qc-cache`，同一份文件再次质检直接复用结论（缓存超过 1GB 时自动清理最旧条目），源文件内容变化、规则参数变化或工具代码升级都会自然失效重算；`QC_CACHE=off` 可关闭缓存。当前状态可在 `/health` 的 `qcJobs`、`qcCache` 字段查看。
+
+在本仓库 16 个真实视频 Episode（69MB）上实测：单进程 10.08s，默认并行 3.54s，热缓存重复质检 0.51s；240 帧逐帧 HDF5 Episode 从 11.5s 降到 2.54s（热缓存 0.50s）。并行与缓存均不改变结论，串行/并行/缓存三份 JSON 输出逐字节一致。
+
 ## 输出格式
 
 | 格式 | 实际产物 | 兼容范围 |
@@ -264,8 +268,9 @@ UMI Session 同样记录逐文件 SHA-256；历史清单由后台溯源任务原
 | 三种格式生成、官方 LeRobot v3.0 验证、下载、重复复用、权限与旧包失效 | [交付接口测试](tests/delivery-api.test.js) |
 | 官方加载、DataLoader、轨迹回读、缺视角 / 时间戳倒序拒绝 | [转换器测试](tests/test_delivery_convert.py)、[官方验证器](tools/official_lerobot.py) |
 | TeleUMI Session 聚合、时序质检、标注验收与 LeRobot v3.0 交付 | [UMI 导入测试](tests/umi-session-import.test.js)、[UMI 交付测试](tests/umi-session-delivery.test.js)、[UMI 转换器测试](tests/test_umi_convert.py) |
+| 质检并行与缓存不改变结论、缓存按内容失效 | [生产检查测试](tests/test_production_check.py) |
 
-2026-12-03 本地复核结果：**66 项 Node 测试 + 20 项 Python 测试通过**，常规 Python 环境中 2 项官方 LeRobot 交付测试按依赖条件跳过；官方 LeRobot 0.4.4 环境中的 HDF5/UMI→v3.0、源数值逐帧回读、路径脱敏和独立 ZIP 验包测试通过。测试与结构验证不代表具体训练效果已经验收。
+2026-12-14 本地复核结果：**66 项 Node 测试 + 23 项 Python 测试通过**，常规 Python 环境中 2 项官方 LeRobot 交付测试按依赖条件跳过；官方 LeRobot 0.4.4 环境中的 HDF5/UMI→v3.0、源数值逐帧回读、路径脱敏和独立 ZIP 验包测试通过。测试与结构验证不代表具体训练效果已经验收。
 
 ```powershell
 node --check serve.js

@@ -72,6 +72,7 @@ try {
         bundleId: asset.bundleId,
         relativePath: asset.relativePath || asset.name,
         path: sourcePath,
+        sha256: asset.serverFile?.sha256 || null,
       });
     }
     parentPort.postMessage({ type: 'progress', completed: index + 1, total: assets.length, assetId: asset.id, assetName: asset.name });
