@@ -4,6 +4,10 @@ import math
 import os
 import sys
 
+import numpy as np
+from custom_rules import evaluate_custom_rules
+from physics_qc import analyze_episode_physics
+
 
 REQUIRED = {
     "timestamp": "标量时间戳",
@@ -31,7 +35,7 @@ def flatten(value):
         yield value
 
 
-def check_file(path, features=None, fps=None):
+def check_file(path, features=None, fps=None, physics_options=None, custom_rules=None, cameras=None):
     import pyarrow.parquet as pq
 
     parquet = pq.ParquetFile(path)
@@ -126,6 +130,53 @@ def check_file(path, features=None, fps=None):
                 finding("mixed_episode", name, None, "多个索引", "单个 Episode 索引", "同一文件含多个 Episode 索引")
     if numeric_invalid:
         issues.append(f"发现 {numeric_invalid} 个非有限数值")
+    physics = None
+    if table is not None and row_count > 0 and not numeric_invalid:
+        state_mat = None
+        action_mat = None
+        if "observation.state" in table.column_names and len(vector_lengths.get("observation.state") or []) == 1 and vector_lengths["observation.state"][0] > 0:
+            try:
+                state_mat = np.asarray(table["observation.state"].to_pylist(), dtype=np.float64)
+            except Exception:
+                state_mat = None
+        if "action" in table.column_names and len(vector_lengths.get("action") or []) == 1 and vector_lengths["action"][0] > 0:
+            try:
+                action_mat = np.asarray(table["action"].to_pylist(), dtype=np.float64)
+            except Exception:
+                action_mat = None
+        if state_mat is not None or action_mat is not None:
+            feat_state = (features or {}).get("observation.state") or {}
+            feat_action = (features or {}).get("action") or {}
+            feat_names = feat_state.get("names") or feat_action.get("names")
+            if isinstance(feat_names, dict):
+                feat_names = next(iter(feat_names.values()), None)
+            feature_names = [str(item) for item in feat_names] if isinstance(feat_names, list) else None
+            inferred_fps = fps
+            if not (isinstance(inferred_fps, (int, float)) and inferred_fps > 0) and "timestamp" in table.column_names and row_count >= 2:
+                ts_vals = [scalar(v) for v in table["timestamp"].to_pylist()]
+                deltas = [r - l for l, r in zip(ts_vals, ts_vals[1:]) if isinstance(l, (int, float)) and isinstance(r, (int, float)) and r > l]
+                if deltas:
+                    med_dt = float(np.median(deltas))
+                    if med_dt > 0:
+                        inferred_fps = 1.0 / med_dt
+            physics = analyze_episode_physics(state_mat, action_mat, inferred_fps, feature_names=feature_names, options=physics_options)
+            for p_issue in physics.get("issues") or []:
+                if p_issue.get("severity") == "高":
+                    finding(p_issue["code"], p_issue.get("field") or "observation.state", p_issue.get("row"), p_issue.get("actual"), p_issue.get("expected"), p_issue["message"])
+    custom_res = None
+    if isinstance(custom_rules, dict) and custom_rules.get("enabled"):
+        declared_cams = cameras
+        if declared_cams is None and isinstance(features, dict):
+            declared_cams = [k for k, v in features.items() if isinstance(v, dict) and v.get("dtype") in ("video", "image")]
+        feat_state = (features or {}).get("observation.state") or {}
+        names_raw = feat_state.get("names")
+        if isinstance(names_raw, dict):
+            names_raw = next(iter(names_raw.values()), None)
+        f_names = [str(item) for item in names_raw] if isinstance(names_raw, list) else None
+        s_mat = state_mat if table is not None and row_count > 0 and not numeric_invalid else None
+        a_mat = action_mat if table is not None and row_count > 0 and not numeric_invalid else None
+        eff_fps = (physics or {}).get("metrics", {}).get("fps") or fps
+        custom_res = evaluate_custom_rules(custom_rules, frame_count=row_count, fps=eff_fps, cameras=declared_cams, state=s_mat, action=a_mat, feature_names=f_names)
     def endpoint(index):
         if table is None or not row_count or "timestamp" not in table.column_names: return None
         value = table["timestamp"][index].as_py()
@@ -145,6 +196,8 @@ def check_file(path, features=None, fps=None):
         "findingCount": finding_count,
         "firstTimestamp": endpoint(0),
         "lastTimestamp": endpoint(-1),
+        "physics": physics,
+        "customRules": custom_res,
     }
 
 

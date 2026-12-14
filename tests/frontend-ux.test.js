@@ -23,4 +23,15 @@ test('frontend exposes responsive, keyboard and filter feedback controls', () =>
   assert.match(extensions, /State \/ Action 数值轨迹/);
   assert.match(extensions, /质量分数分布/);
   assert.match(styles, /\.qc-score-summary/);
+  assert.match(extensions, /id="batchDiagnosticsSection"/);
+  assert.match(extensions, /workspace-heatmap-grid/);
+  assert.match(extensions, /episodePhysicsRefineryPanel/);
+  assert.match(extensions, /id="remedyPreviewResult"/);
+  assert.match(extensions, /id="physicsRobotProfile"/);
+  assert.match(extensions, /id="customRulesEnabled"/);
+  assert.match(extensions, /id="customChannelBounds"/);
+  assert.match(styles, /\.batch-diag-panel/);
+  assert.match(styles, /\.workspace-heatmap-grid/);
+  assert.match(styles, /\.refinery-panel/);
+  assert.match(styles, /\.custom-rules-divider/);
 });

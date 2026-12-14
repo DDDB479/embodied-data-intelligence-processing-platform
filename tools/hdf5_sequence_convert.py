@@ -208,12 +208,42 @@ def build_dataset(manifest: dict, output: Path):
         image_writer_threads=0, batch_encoding_size=1, streaming_encoding=True,
     )
     episode_records, annotation_lines, source_records, numeric_expectations = [], [], [], []
+    recipe_obj = manifest.get('recipe')
+    refinery_summary = None
+    if recipe_obj:
+        from signal_remedies import apply_episode_remedies, normalize_recipe, recipe_sha256, resolve_episode_recipe
+        recipe_obj = normalize_recipe(recipe_obj)
+        refinery_summary = {'recipeSha256': recipe_sha256(recipe_obj), 'episodesModified': 0, 'repairedSpikes': 0, 'lagAlignedEpisodes': 0, 'smoothedEpisodes': 0, 'trimmedFrames': 0}
     total_frames = sum(len(episode['files']) for episode in episodes)
     completed_frames = 0
     for output_index, episode in enumerate(episodes):
         instruction = str(episode['instruction']).strip()
         previous_ms = None
-        for frame_index, file_record in enumerate(episode['files']):
+        ep_files = list(episode['files'])
+        remedied_state, remedied_action = None, None
+        if recipe_obj:
+            ep_recipe = resolve_episode_recipe(recipe_obj, episode.get('assetId'), str(episode.get('episodeIndex')), episode.get('relativePath'))
+            if ep_recipe:
+                raw_s, raw_a = [], []
+                for rec in ep_files:
+                    with h5py.File(Path(rec['path']), 'r') as h_pre:
+                        raw_s.append(read_numeric(h_pre, STATE_FIELD, 16))
+                        raw_a.append(read_numeric(h_pre, ACTION_FIELD, 16))
+                s_eff, a_eff, r_sum = apply_episode_remedies(np.vstack(raw_s), np.vstack(raw_a), ep_recipe)
+                trim = r_sum.get('trimApplied')
+                if trim:
+                    ep_files = ep_files[trim[0] : trim[1] + 1]
+                remedied_state = s_eff.astype(np.float32)
+                remedied_action = a_eff.astype(np.float32)
+                if r_sum['repairedSpikes'] or r_sum['lagShift'] or r_sum['smoothedColumns'] or r_sum['trimmedFrames']:
+                    refinery_summary['episodesModified'] += 1
+                    refinery_summary['repairedSpikes'] += int(r_sum['repairedSpikes'])
+                    refinery_summary['trimmedFrames'] += int(r_sum['trimmedFrames'])
+                    if r_sum['lagShift']:
+                        refinery_summary['lagAlignedEpisodes'] += 1
+                    if r_sum['smoothedColumns']:
+                        refinery_summary['smoothedEpisodes'] += 1
+        for frame_index, file_record in enumerate(ep_files):
             file_path = Path(file_record['path'])
             if not file_path.is_file():
                 raise FileNotFoundError(f'HDF5 帧文件不存在：{file_path}')
@@ -231,8 +261,8 @@ def build_dataset(manifest: dict, output: Path):
                 previous_ms = source_ms
                 numeric_values = {
                     'task': instruction,
-                    'observation.state': read_numeric(handle, STATE_FIELD, 16),
-                    'action': read_numeric(handle, ACTION_FIELD, 16),
+                    'observation.state': remedied_state[frame_index] if remedied_state is not None else read_numeric(handle, STATE_FIELD, 16),
+                    'action': remedied_action[frame_index] if remedied_action is not None else read_numeric(handle, ACTION_FIELD, 16),
                     'observation.eef': read_numeric(handle, 'puppet/eef', 28),
                     'master.eef': read_numeric(handle, 'master/eef', 28),
                     'observation.joint_effort': read_numeric(handle, 'puppet/joint_effort', 16),
@@ -259,13 +289,13 @@ def build_dataset(manifest: dict, output: Path):
             if completed_frames % 50 == 0 or completed_frames == total_frames:
                 print('PROGRESS ' + json.dumps({'completed': completed_frames, 'total': total_frames, 'stage': 'encode'}), file=sys.stderr, flush=True)
         dataset.save_episode(parallel_encoding=False)
-        episode_records.append({'episode_index': output_index, 'source_episode_index': int(episode['episodeIndex']), 'length': len(episode['files']), 'instruction': instruction})
+        episode_records.append({'episode_index': output_index, 'source_episode_index': int(episode['episodeIndex']), 'length': len(ep_files), 'instruction': instruction})
         annotation_lines.append({'episode_index': output_index, 'instruction': instruction})
     dataset.finalize()
     (output / 'annotations.jsonl').write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in annotation_lines), encoding='utf-8')
     numeric_consistency = verify_numeric_consistency(output, numeric_expectations)
     (output / 'hdf5-source-index.json').write_text(json.dumps({'schemaVersion': 1, 'fps': fps, 'timestampStepMs': step_ms, 'episodes': episode_records, 'sourceFiles': source_records}, ensure_ascii=False, indent=2), encoding='utf-8')
-    return {'episodes': len(episode_records), 'frames': sum(item['length'] for item in episode_records), 'fps': fps, 'cameras': CAMERAS, 'annotations': annotation_lines, 'sourceNumericConsistency': numeric_consistency}
+    return {'episodes': len(episode_records), 'frames': sum(item['length'] for item in episode_records), 'fps': fps, 'cameras': CAMERAS, 'annotations': annotation_lines, 'sourceNumericConsistency': numeric_consistency, 'refinery': refinery_summary}
 
 
 def write_inventory(root: Path):

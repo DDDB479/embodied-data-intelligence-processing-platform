@@ -67,12 +67,22 @@ for index, timestamp in enumerate([0, 50, 100]):
     assert.equal(imported.status, 201, JSON.stringify(imported.body));
     const bundleId = imported.body.bundleId;
     const assetIds = imported.body.assets.map(asset => asset.id);
-    const previewJob = await request(port, 'POST', '/api/jobs', { kind: 'preview', payload: { assetId: assetIds[0] } }, cookie);
-    assert.equal(previewJob.status, 202, JSON.stringify(previewJob.body));
+    const signals = await request(port, 'GET', `/api/episodes/${assetIds[0]}/signals?maxPoints=100`, null, cookie);
+    assert.equal(signals.status, 200, JSON.stringify(signals.body));
+    assert.equal(signals.body.profile, 'hdf5-teleop-signals-v1');
+    assert.equal(signals.body.frameCount, 3);
+    assert.equal(signals.body.groups[0].id, 'joints');
+    assert.equal(signals.body.channels.length >= 16, true);
+    assert.equal(signals.body.coordinate.verified, false);
+    const qc = await request(port, 'POST', '/api/qc/run', { scope: '全部数据', template: '标准质检', targetIds: assetIds }, cookie);
+    assert.equal(qc.status, 201, JSON.stringify(qc.body));
+    assert.equal(qc.body.assets[0].status, '已通过');
+    assert.equal(qc.body.previewJobs.length, 1);
+    assert.equal(qc.body.previewJobs[0].kind, 'preview');
     let previewResult;
     for (let attempt = 0; attempt < 120; attempt++) {
       const jobs = await request(port, 'GET', '/api/jobs', null, cookie);
-      previewResult = jobs.body.jobs.find(job => job.id === previewJob.body.job.id);
+      previewResult = jobs.body.jobs.find(job => job.id === qc.body.previewJobs[0].id);
       if (previewResult && ['succeeded', 'failed'].includes(previewResult.status)) break;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
@@ -89,16 +99,6 @@ for index, timestamp in enumerate([0, 50, 100]):
     const previewThumb = await request(port, 'GET', `/api/episodes/${assetIds[0]}/preview/middle.jpg`, null, cookie);
     assert.equal(previewThumb.status, 200);
     assert.equal(previewThumb.headers['content-type'], 'image/jpeg');
-    const signals = await request(port, 'GET', `/api/episodes/${assetIds[0]}/signals?maxPoints=100`, null, cookie);
-    assert.equal(signals.status, 200, JSON.stringify(signals.body));
-    assert.equal(signals.body.profile, 'hdf5-teleop-signals-v1');
-    assert.equal(signals.body.frameCount, 3);
-    assert.equal(signals.body.groups[0].id, 'joints');
-    assert.equal(signals.body.channels.length >= 16, true);
-    assert.equal(signals.body.coordinate.verified, false);
-    const qc = await request(port, 'POST', '/api/qc/run', { scope: '全部数据', template: '标准质检', targetIds: assetIds }, cookie);
-    assert.equal(qc.status, 201, JSON.stringify(qc.body));
-    assert.equal(qc.body.assets[0].status, '已通过');
     const generated = await request(port, 'POST', '/api/annotations/generate', {}, cookie);
     assert.equal(generated.status, 201);
     assert.equal(generated.body.annotations.length, 1);

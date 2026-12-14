@@ -194,6 +194,12 @@ def build_dataset(manifest: dict, output: Path):
     total_frames = sum(len(read_csv(episode['required']['rgbTimestamps'])) for episode in episodes)
     completed = 0
     episode_records, annotation_lines, source_records, camera_records, numeric_expectations = [], [], [], [], {}
+    recipe_obj = manifest.get('recipe')
+    refinery_summary = None
+    if recipe_obj:
+        from signal_remedies import apply_episode_remedies, normalize_recipe, recipe_sha256, resolve_episode_recipe
+        recipe_obj = normalize_recipe(recipe_obj)
+        refinery_summary = {'recipeSha256': recipe_sha256(recipe_obj), 'episodesModified': 0, 'repairedSpikes': 0, 'lagAlignedEpisodes': 0, 'smoothedEpisodes': 0, 'trimmedFrames': 0}
     for output_index, episode in enumerate(episodes):
         instruction = str(episode.get('instruction') or '').strip()
         if not instruction:
@@ -201,14 +207,38 @@ def build_dataset(manifest: dict, output: Path):
         required = episode['required']
         verified_sources = verify_episode_sources(episode)
         rgb_time, state, action = load_episode_arrays(required)
+        raw_total = len(rgb_time)
+        trim_range = None
+        if recipe_obj:
+            ep_recipe = resolve_episode_recipe(recipe_obj, episode.get('assetId'), str(episode.get('episodeIndex')), episode.get('sessionId'))
+            if ep_recipe:
+                s_eff, a_eff, r_sum = apply_episode_remedies(state, action, ep_recipe, feature_names=STATE_NAMES)
+                state = s_eff.astype(np.float32)
+                action = a_eff.astype(np.float32)
+                trim_range = r_sum.get('trimApplied')
+                if trim_range:
+                    rgb_time = rgb_time[trim_range[0] : trim_range[1] + 1]
+                if r_sum['repairedSpikes'] or r_sum['lagShift'] or r_sum['smoothedColumns'] or r_sum['trimmedFrames']:
+                    refinery_summary['episodesModified'] += 1
+                    refinery_summary['repairedSpikes'] += int(r_sum['repairedSpikes'])
+                    refinery_summary['trimmedFrames'] += int(r_sum['trimmedFrames'])
+                    if r_sum['lagShift']:
+                        refinery_summary['lagAlignedEpisodes'] += 1
+                    if r_sum['smoothedColumns']:
+                        refinery_summary['smoothedEpisodes'] += 1
         video_info = inspect_video(Path(required['video']))
         if abs(video_info['fps'] - fps) > 0.05 or video_info['width'] != first_video['width'] or video_info['height'] != first_video['height']:
             raise ValueError(f'Episode {episode.get("episodeIndex")} video format differs from the first episode')
         frame_count = 0
+        raw_video_frames = 0
         with av.open(str(required['video'])) as container:
-            for frame_index, decoded in enumerate(container.decode(video=0)):
-                if frame_index >= len(rgb_time):
+            for src_index, decoded in enumerate(container.decode(video=0)):
+                raw_video_frames += 1
+                if src_index >= raw_total:
                     raise ValueError(f'Episode {episode.get("episodeIndex")} video has more frames than RGB timestamps')
+                if trim_range and (src_index < trim_range[0] or src_index > trim_range[1]):
+                    continue
+                frame_index = src_index - trim_range[0] if trim_range else src_index
                 image = decoded.to_ndarray(format='rgb24')
                 timestamp_ms = np.asarray([(rgb_time[frame_index] - rgb_time[0]) / 1e6], dtype=np.float32)
                 dataset.add_frame({
@@ -227,8 +257,8 @@ def build_dataset(manifest: dict, output: Path):
                 completed += 1
                 if completed % 100 == 0 or completed == total_frames:
                     print('PROGRESS ' + json.dumps({'completed': completed, 'total': total_frames, 'stage': 'encode'}), file=sys.stderr, flush=True)
-        if frame_count != len(rgb_time):
-            raise ValueError(f'Episode {episode.get("episodeIndex")} has {frame_count} video frames but {len(rgb_time)} RGB timestamps')
+        if raw_video_frames != raw_total:
+            raise ValueError(f'Episode {episode.get("episodeIndex")} has {raw_video_frames} video frames but {raw_total} RGB timestamps')
         dataset.save_episode(parallel_encoding=False)
         episode_records.append({'episode_index': output_index, 'source_session': episode.get('sessionId'), 'length': frame_count, 'instruction': instruction})
         annotation_lines.append({'episode_index': output_index, 'instruction': instruction})
@@ -239,7 +269,7 @@ def build_dataset(manifest: dict, output: Path):
     numeric_consistency = verify_numeric_consistency(output, numeric_expectations)
     (output / 'annotations.jsonl').write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in annotation_lines), encoding='utf-8')
     (output / 'umi-source-index.json').write_text(json.dumps({'schemaVersion': 2, 'profile': 'umi-session-v1', 'fps': fps, 'episodes': episode_records, 'sourceFiles': source_records, 'source': camera_records}, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
-    return {'episodes': len(episode_records), 'frames': completed, 'fps': fps_value, 'cameras': [CAMERA_KEY], 'annotations': annotation_lines, 'sourceNumericConsistency': numeric_consistency}
+    return {'episodes': len(episode_records), 'frames': completed, 'fps': fps_value, 'cameras': [CAMERA_KEY], 'annotations': annotation_lines, 'sourceNumericConsistency': numeric_consistency, 'refinery': refinery_summary}
 
 
 def write_inventory(root: Path):

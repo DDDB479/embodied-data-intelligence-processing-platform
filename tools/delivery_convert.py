@@ -71,10 +71,11 @@ def run_official_lerobot(dataset, official_python, official_tool):
     return payload
 
 
-def convert(source, output, target, annotations, evidence=None, official_python=None, official_tool=None):
+def convert(source, output, target, annotations, evidence=None, official_python=None, official_tool=None, recipe=None):
     import numpy as np
     import pyarrow as pa
     import pyarrow.parquet as pq
+    from signal_remedies import apply_episode_remedies, normalize_recipe, recipe_sha256, resolve_episode_recipe
 
     source = Path(source).resolve()
     output = Path(output).resolve()
@@ -112,6 +113,12 @@ def convert(source, output, target, annotations, evidence=None, official_python=
         task_map = {}
         instruction_tasks = {}
         seen_episodes = set()
+        recipe_obj = None
+        if recipe:
+            recipe_obj = normalize_recipe(json.loads(Path(recipe).read_text(encoding='utf-8')) if isinstance(recipe, (str, Path)) else recipe)
+        refinery_summary = {'recipeSha256': recipe_sha256(recipe_obj), 'episodesModified': 0, 'repairedSpikes': 0, 'lagAlignedEpisodes': 0, 'smoothedEpisodes': 0} if recipe_obj else None
+        raw_state_names = (info.get('features') or {}).get('observation.state', {}).get('names')
+        state_feature_names = raw_state_names if isinstance(raw_state_names, list) else None
         for file in files:
             table = pq.read_table(file)
             rows = table.to_pylist()
@@ -135,6 +142,23 @@ def convert(source, output, target, annotations, evidence=None, official_python=
             task_map[task_index] = instruction
             task_column = table['task_index']
             table = table.set_column(table.column_names.index('task_index'), 'task_index', pa.array([task_index] * len(rows), type=task_column.type))
+            if recipe_obj:
+                ep_recipe = resolve_episode_recipe(recipe_obj, str(episode), file.stem)
+                # delivery_convert 保留原始视频不重编码，仅应用不改变帧数的信号修复（毛刺/滞后/平滑）
+                ep_recipe.pop('trim', None)
+                if ep_recipe:
+                    s_arr = np.asarray(table['observation.state'].to_pylist(), dtype=np.float64)
+                    a_arr = np.asarray(table['action'].to_pylist(), dtype=np.float64)
+                    s_eff, a_eff, r_sum = apply_episode_remedies(s_arr, a_arr, ep_recipe, feature_names=state_feature_names)
+                    if r_sum['repairedSpikes'] or r_sum['lagShift'] or r_sum['smoothedColumns']:
+                        table = table.set_column(table.column_names.index('observation.state'), 'observation.state', pa.array(s_eff.tolist(), type=table['observation.state'].type))
+                        table = table.set_column(table.column_names.index('action'), 'action', pa.array(a_eff.tolist(), type=table['action'].type))
+                        refinery_summary['episodesModified'] += 1
+                        refinery_summary['repairedSpikes'] += int(r_sum['repairedSpikes'])
+                        if r_sum['lagShift']:
+                            refinery_summary['lagAlignedEpisodes'] += 1
+                        if r_sum['smoothedColumns']:
+                            refinery_summary['smoothedEpisodes'] += 1
             rows = table.to_pylist()
             timestamps = [float(row['timestamp']) for row in rows]
             if any(not math.isfinite(t) or t < 0 for t in timestamps) or any(b <= a for a, b in zip(timestamps, timestamps[1:])):
@@ -209,7 +233,7 @@ def convert(source, output, target, annotations, evidence=None, official_python=
         official = None
         if target == 'lerobot':
             official = run_official_lerobot(staging, official_python or find_official_python(Path(__file__).resolve().parents[1]), official_tool or Path(__file__).with_name('official_lerobot.py'))
-        report = {'ok': True, 'format': target, 'formatVersion': 'v3.0' if target == 'lerobot' else None, 'schema': 'embodied-json' if target == 'mcap' else 'zarr-v2-columns' if target == 'zarr' else 'lerobot-v3', 'episodes': len(files), 'frames': rows_total, 'media': media, 'sourceFiles': source_hashes, 'taskNormalization': 'instruction-to-task-index', 'validation': 'official-lerobot-v3-loader+round-trip-all-columns-and-media-sha256' if target == 'lerobot' else 'round-trip-all-columns-and-media-sha256', 'videoMode': 'official-lerobot-v3-video-shards' if target == 'lerobot' else 'original-files-with-relative-references', 'rosCompatible': False, 'officialVerification': None if not official else {'status': official.get('status'), 'officialLerobotVersion': official.get('official_lerobot_version'), 'episodeCount': official.get('episode_count'), 'frameCount': official.get('frame_count'), 'videoKeys': official.get('video_keys'), 'sampleCount': official.get('sample_count'), 'batchShapes': official.get('batch_shapes'), 'datasetFingerprint': official.get('dataset_fingerprint'), 'evidence': 'official-lerobot-verification.json'}}
+        report = {'ok': True, 'format': target, 'formatVersion': 'v3.0' if target == 'lerobot' else None, 'schema': 'embodied-json' if target == 'mcap' else 'zarr-v2-columns' if target == 'zarr' else 'lerobot-v3', 'episodes': len(files), 'frames': rows_total, 'media': media, 'sourceFiles': source_hashes, 'refinery': refinery_summary, 'taskNormalization': 'instruction-to-task-index', 'validation': 'official-lerobot-v3-loader+round-trip-all-columns-and-media-sha256' if target == 'lerobot' else 'round-trip-all-columns-and-media-sha256', 'videoMode': 'official-lerobot-v3-video-shards' if target == 'lerobot' else 'original-files-with-relative-references', 'rosCompatible': False, 'officialVerification': None if not official else {'status': official.get('status'), 'officialLerobotVersion': official.get('official_lerobot_version'), 'episodeCount': official.get('episode_count'), 'frameCount': official.get('frame_count'), 'videoKeys': official.get('video_keys'), 'sampleCount': official.get('sample_count'), 'batchShapes': official.get('batch_shapes'), 'datasetFingerprint': official.get('dataset_fingerprint'), 'evidence': 'official-lerobot-verification.json'}}
         (staging / 'conversion-report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
         if evidence:
             shutil.copyfile(evidence, staging / 'acceptance-evidence.json')
@@ -250,9 +274,10 @@ if __name__ == '__main__':
     parser.add_argument('--evidence')
     parser.add_argument('--official-python')
     parser.add_argument('--official-tool')
+    parser.add_argument('--recipe')
     args = parser.parse_args()
     try:
-        print(json.dumps(convert(args.source, args.output, args.target, args.annotations, args.evidence, args.official_python, args.official_tool), ensure_ascii=True))
+        print(json.dumps(convert(args.source, args.output, args.target, args.annotations, args.evidence, args.official_python, args.official_tool, args.recipe), ensure_ascii=True))
     except Exception as error:
         print(json.dumps({'ok': False, 'error': str(error)}, ensure_ascii=True))
         raise SystemExit(1)

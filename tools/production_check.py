@@ -8,10 +8,27 @@ import os
 import statistics
 import sys
 from pathlib import Path
+from channel_semantics import align_quaternion_signs
+from custom_rules import evaluate_custom_rules
 from lerobot_schema_check import check_file
+from physics_qc import analyze_episode_physics, calibrate_cohort_servo_lag
+from visual_qc import compute_frame_visual_metrics, evaluate_visual_sequence
 
-CACHE_FORMAT = 'production-evidence-v3'
-TOOL_FINGERPRINT = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+CACHE_FORMAT = 'production-evidence-v4'
+
+
+def _compute_tool_fingerprint():
+    digest = hashlib.sha256()
+    tool_dir = Path(__file__).parent
+    for name in ('production_check.py', 'lerobot_schema_check.py', 'channel_semantics.py', 'physics_qc.py', 'visual_qc.py', 'custom_rules.py'):
+        target = tool_dir / name
+        if target.is_file():
+            digest.update(name.encode('utf-8'))
+            digest.update(target.read_bytes())
+    return digest.hexdigest()
+
+
+TOOL_FINGERPRINT = _compute_tool_fingerprint()
 
 
 def stream_sha256(path, chunk_size=1024 * 1024):
@@ -76,11 +93,16 @@ def check_video(path, options):
     count = black = frozen = 0
     findings = []
     previous = previous_pts = None
+    visual_samples = []
+    visual_opts = options.get('visual', options) if isinstance(options, dict) else {}
+    visual_profile = str(visual_opts.get('profile') or 'balanced')
+    max_visual_samples = max(12, int(visual_opts.get('maxVisualSamples', 60)))
     with av.open(str(path)) as container:
         if not container.streams.video:
             raise ValueError("没有视频轨道")
         stream = container.streams.video[0]
         fps = float(stream.average_rate) if stream.average_rate else None
+        visual_stride = max(1, int(round((fps or 30.0) / 2.0)))
         first = last = None
         for frame in container.decode(stream):
             time = float(frame.time) if frame.time is not None else None
@@ -94,6 +116,11 @@ def check_video(path, options):
             # These are review candidates, not proof the task failed.
             if float(np.mean(pixels)) <= options.get("blackMeanMax", 8):
                 black += 1
+            if count % visual_stride == 0:
+                visual_samples.append((count, compute_frame_visual_metrics(pixels)))
+                if len(visual_samples) >= max_visual_samples * 2:
+                    visual_samples = visual_samples[::2]
+                    visual_stride *= 2
             small = pixels[::max(1, pixels.shape[0] // 64), ::max(1, pixels.shape[1] // 64)].astype(float)
             if previous is not None and small.shape == previous.shape and float(np.mean(np.abs(small - previous))) <= options.get("freezeDifferenceMax", 0.15):
                 frozen += 1
@@ -106,7 +133,8 @@ def check_video(path, options):
             findings.append({"code": "black_frames", "actual": black / count, "expected": f"< {options.get('blackRatioMax', 0.95)}", "message": "黑屏候选比例超过阈值，需人工查看"})
         if frozen / max(1, count - 1) >= options.get("freezeRatioMax", 0.98) and count >= 10:
             findings.append({"code": "frozen_frames", "actual": frozen / max(1, count - 1), "expected": f"< {options.get('freezeRatioMax', 0.98)}", "message": "静止或冻结候选比例超过阈值，需人工查看"})
-        return {"status": "invalid" if findings else "verified", "decoder": "pyav", "frames": count, "width": stream.width, "height": stream.height, "fps": fps, "duration": duration, "blackFrames": black, "frozenFrames": frozen, "findings": findings, "issues": [item['message'] for item in findings]}
+        visual = evaluate_visual_sequence(visual_samples, camera_name=Path(path).stem, fps=fps or 30.0, profile=visual_profile)
+        return {"status": "invalid" if findings else "verified", "decoder": "pyav", "frames": count, "width": stream.width, "height": stream.height, "fps": fps, "duration": duration, "blackFrames": black, "frozenFrames": frozen, "findings": findings, "issues": [item['message'] for item in findings], "visual": visual}
 
 
 def hdf5_issue(code, message, severity='高', field=None, actual=None, expected=None):
@@ -128,6 +156,7 @@ def decode_hdf5_image(value):
         stream = container.streams.video[0]
         frame = next(container.decode(stream))
         gray = frame.to_ndarray(format='gray')
+        visual = compute_frame_visual_metrics(gray)
         return {
             'codec': stream.codec_context.name,
             'pixFmt': stream.codec_context.pix_fmt,
@@ -137,6 +166,7 @@ def decode_hdf5_image(value):
             'std': float(np.std(gray)),
             'zeroRatio': float(np.mean(gray == 0)),
             'nearBlackRatio': float(np.mean(gray < 8)),
+            'visual': visual,
         }
 
 
@@ -153,6 +183,7 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
     decoded = failures = 0
     dimensions = {}
     zero_ratios = []
+    rgb_visual = {}
     min_width = int(options.get('minWidth', 640))
     min_height = int(options.get('minHeight', 480))
     black_max = float(options.get('blackMeanMax', 8))
@@ -179,6 +210,8 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
                 if kind == 'rgb' and stats['mean'] <= black_max:
                     message = f'{kind}/{name} 第 {index} 帧接近全黑'
                     issues.append(hdf5_issue('black_image', message, '中', f'{group_name}/{name}', stats['mean'], f'> {black_max}'))
+                if kind == 'rgb' and index == 0 and stats.get('visual'):
+                    rgb_visual[name] = stats['visual']
                 if kind == 'depth':
                     zero_ratios.append(stats['zeroRatio'])
                     if stats['zeroRatio'] > depth_max:
@@ -190,6 +223,8 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
     metrics[f'{kind}DecodedImages'] = decoded
     metrics[f'{kind}DecodeFailures'] = failures
     metrics[f'{kind}Dimensions'] = dimensions
+    if rgb_visual:
+        metrics['_rgbVisual'] = rgb_visual
     if zero_ratios:
         metrics['depthZeroRatioMax'] = max(zero_ratios)
 
@@ -275,6 +310,27 @@ def check_hdf5(path, options, expected_sha256=None, actual_sha256=None):
             limitations.append('HDF5 未提供关节单位、相机内参/外参或时间戳单位元数据，物理量和跨模态标定仅能记录，不能最终判定')
         high = any(item['severity'] == '高' for item in issues)
         status = 'invalid' if high else 'warning' if issues else 'verified'
+        frame_vectors = None
+        physics = None
+        if 'puppet/joint_position' in values and 'master/joint_position' in values:
+            s_vec = np.asarray(values['puppet/joint_position'], dtype=np.float64)
+            a_vec = np.asarray(values['master/joint_position'], dtype=np.float64)
+            if s_vec.ndim == 1 and a_vec.ndim == 1 and s_vec.shape == a_vec.shape and bool(np.isfinite(s_vec).all()) and bool(np.isfinite(a_vec).all()):
+                frame_vectors = {'state': s_vec.tolist(), 'action': a_vec.tolist()}
+            elif s_vec.ndim == 2 and a_vec.ndim == 2 and s_vec.shape == a_vec.shape and s_vec.shape[0] >= 3 and bool(np.isfinite(s_vec).all()) and bool(np.isfinite(a_vec).all()):
+                inferred_fps = 30.0
+                if len(timestamps) >= 2:
+                    deltas = [r - l for l, r in zip(timestamps, timestamps[1:]) if r > l]
+                    if deltas:
+                        med_dt = float(statistics.median(deltas))
+                        if med_dt > 0:
+                            inferred_fps = (1000.0 / med_dt) if med_dt > 2.0 else (1.0 / med_dt)
+                physics = analyze_episode_physics(s_vec, a_vec, inferred_fps, options=options.get('physics', options) if isinstance(options, dict) else {})
+                for p_issue in physics.get('issues') or []:
+                    if p_issue.get('severity') == '高':
+                        issues.append(p_issue)
+                high = any(item['severity'] == '高' for item in issues)
+                status = 'invalid' if high else 'warning' if issues else 'verified'
         return {
             'status': status,
             'profile': HDF5_PROFILE,
@@ -283,8 +339,19 @@ def check_hdf5(path, options, expected_sha256=None, actual_sha256=None):
             'metrics': metrics,
             'datasets': datasets,
             'timestamps': timestamps,
+            'physics': physics,
             'sourceSha256': source_sha256,
+            '_frameVectors': frame_vectors,
         }
+
+
+def _strip_internal_hdf5(report):
+    if not isinstance(report, dict):
+        return report
+    cleaned = {key: value for key, value in report.items() if not str(key).startswith('_')}
+    if isinstance(cleaned.get('metrics'), dict):
+        cleaned['metrics'] = {key: value for key, value in cleaned['metrics'].items() if not str(key).startswith('_')}
+    return cleaned
 
 
 def aggregate_hdf5_members(members, reports, options, asset_id=None):
@@ -299,6 +366,9 @@ def aggregate_hdf5_members(members, reports, options, asset_id=None):
         'depthDecodedImages': 0, 'depthDecodeFailures': 0,
     }
     failed_files = []
+    state_rows = []
+    action_rows = []
+    camera_visual_samples = {}
     for member_index, member in enumerate(members):
         report = reports[member_index]
         timestamps.extend(report.get('timestamps') or [])
@@ -310,6 +380,13 @@ def aggregate_hdf5_members(members, reports, options, asset_id=None):
         metrics['optionalConstantDatasets'] = sorted(set(metrics['optionalConstantDatasets'] + report.get('metrics', {}).get('optionalConstantDatasets', [])))
         datasets.update(report.get('datasets') or {})
         limitations.extend(report.get('limitations') or [])
+        frame_vecs = report.get('_frameVectors')
+        if isinstance(frame_vecs, dict) and frame_vecs.get('state') and frame_vecs.get('action'):
+            state_rows.append(frame_vecs['state'])
+            action_rows.append(frame_vecs['action'])
+        rgb_vis = (report.get('metrics') or {}).get('_rgbVisual') or {}
+        for cam_name, cam_metrics in rgb_vis.items():
+            camera_visual_samples.setdefault(cam_name, []).append((member_index, cam_metrics))
         if report.get('status') in ('invalid', 'not_supported', 'warning'):
             failed_files.append({'relativePath': member.get('relativePath'), 'status': report.get('status')})
         for issue in report.get('issues') or []:
@@ -351,6 +428,56 @@ def aggregate_hdf5_members(members, reports, options, asset_id=None):
             'maxGapMs': max([item['delta'] for item in gaps], default=0), 'gaps': gaps[:100],
         }
     recognized = [report for report in reports if report.get('status') != 'not_supported']
+    physics = None
+    if state_rows and len(state_rows) == len(action_rows) and len({len(row) for row in state_rows + action_rows}) == 1:
+        physics_opts = options.get('physics', options) if isinstance(options, dict) else {}
+        physics = analyze_episode_physics(state_rows, action_rows, sequence.get('observedFps') or 30.0, options=physics_opts)
+        for p_issue in physics.get('issues') or []:
+            if p_issue.get('severity') == '高':
+                unique_issues.insert(0, p_issue)
+    visual = None
+    if camera_visual_samples:
+        import numpy as np
+        visual_opts = options.get('visual', options) if isinstance(options, dict) else {}
+        visual_profile = str(visual_opts.get('profile') or 'balanced')
+        max_vis = max(12, int(visual_opts.get('maxVisualSamples', 60)))
+        cam_results = {}
+        vis_findings = []
+        sharp_medians = []
+        for cam_name in sorted(camera_visual_samples.keys()):
+            samples = camera_visual_samples[cam_name]
+            if len(samples) > max_vis:
+                pick = np.unique(np.linspace(0, len(samples) - 1, max_vis).round().astype(int))
+                samples = [samples[int(idx)] for idx in pick]
+            cam_res = evaluate_visual_sequence(samples, camera_name=cam_name, fps=sequence.get('observedFps') or 30.0, profile=visual_profile)
+            cam_results[cam_name] = {
+                'sampledFrames': cam_res['sampledFrames'],
+                'sharpnessMedian': cam_res['sharpnessMedian'],
+                'blurFrames': cam_res['blurFrames'],
+                'exposureFrames': cam_res['exposureFrames'],
+                'occlusionFrames': cam_res['occlusionFrames'],
+            }
+            if cam_res.get('sharpnessMedian') is not None:
+                sharp_medians.append(float(cam_res['sharpnessMedian']))
+            vis_findings.extend(cam_res.get('findings') or [])
+        visual = {
+            'status': 'warning' if vis_findings else 'verified',
+            'sharpnessMedian': round(float(np.median(sharp_medians)), 2) if sharp_medians else None,
+            'cameras': cam_results,
+            'findings': vis_findings,
+            'issues': [item['message'] for item in vis_findings],
+        }
+    custom_res = None
+    custom_cfg = options.get('customRules') if isinstance(options, dict) else None
+    if isinstance(custom_cfg, dict) and custom_cfg.get('enabled'):
+        custom_res = evaluate_custom_rules(
+            custom_cfg,
+            frame_count=len(members),
+            fps=sequence.get('observedFps') or 30.0,
+            cameras=sorted(camera_visual_samples.keys()),
+            state=state_rows if state_rows else None,
+            action=action_rows if (action_rows and len(action_rows) == len(state_rows)) else None,
+        )
     if not recognized:
         status = 'not_supported'
     elif any(report.get('status') == 'invalid' for report in recognized) or any(item.get('severity') == '高' for item in unique_issues):
@@ -363,6 +490,7 @@ def aggregate_hdf5_members(members, reports, options, asset_id=None):
         'status': status, 'profile': 'matching_cable_frames_v1',
         'issues': unique_issues, 'limitations': sorted(set(limitations)), 'metrics': metrics,
         'datasets': datasets, 'timestamps': timestamps, 'sequence': sequence,
+        'physics': physics, 'visual': visual, 'customRules': custom_res,
         'failedFiles': failed_files[:100], 'failedFileCount': len(failed_files),
     }
 
@@ -420,7 +548,7 @@ def check_umi_session(asset, options):
             issues.append(umi_issue('missing_source_file', f'UMI 源文件不存在：{file_record.get("relativePath") or file_path.name}', field=file_record.get('relativePath')))
             continue
         if expected_sha256:
-            actual_sha256 = hashlib.sha256(file_path.read_bytes()).hexdigest()
+            actual_sha256 = stream_sha256(file_path)
             if actual_sha256 != expected_sha256:
                 issues.append(umi_issue('source_sha256', 'UMI 源文件 SHA-256 与导入清单不一致', field=file_record.get('relativePath'), actual=actual_sha256, expected=expected_sha256))
     missing = [role for role, file in required.items() if not Path(file).is_file()]
@@ -482,6 +610,47 @@ def check_umi_session(asset, options):
     if video.get('status') == 'invalid':
         issues.extend(umi_issue(f'video_{item.get("code", "invalid")}', item.get('message', 'Video check failed')) for item in video.get('findings', []))
 
+    physics = None
+    if len(rgb) >= 3 and len(vive_time) >= 2 and len(clamp_time) >= 2:
+        rgb_arr = np.asarray(rgb, dtype=np.float64)
+        vive_arr = np.asarray(vive_time, dtype=np.float64)
+        clamp_arr = np.asarray(clamp_time, dtype=np.float64)
+        vive_pose = np.asarray([[float(row[key]) for key in ('x_m', 'y_m', 'z_m', 'qx', 'qy', 'qz', 'qw')] for row in vive_rows], dtype=np.float64)
+        if bool(np.isfinite(vive_pose).all()):
+            vive_pose[:, 3:7] = align_quaternion_signs(vive_pose[:, 3:7])
+            interp_pose = np.column_stack([np.interp(rgb_arr, vive_arr, vive_pose[:, col]) for col in range(7)])
+            q_norms = np.linalg.norm(interp_pose[:, 3:7], axis=1, keepdims=True)
+            valid_q = q_norms[:, 0] > 1e-8
+            interp_pose[valid_q, 3:7] /= q_norms[valid_q]
+            interp_clamp = np.interp(rgb_arr, clamp_arr, np.asarray(clamp_value, dtype=np.float64))
+            umi_state = np.column_stack([interp_pose, interp_clamp])
+            physics_opts = options.get('physics', options) if isinstance(options, dict) else {}
+            physics = analyze_episode_physics(
+                umi_state,
+                None,
+                rgb_metrics['hz'] or 40.0,
+                feature_names=['x', 'y', 'z', 'qx', 'qy', 'qz', 'qw', 'gripper'],
+                options=physics_opts,
+                gripper_series=[interp_clamp],
+                check_lag_and_stall=False,
+            )
+            for p_issue in physics.get('issues') or []:
+                if p_issue.get('severity') == '高':
+                    issues.append(umi_issue(p_issue['code'], p_issue['message'], '高', field=p_issue.get('field'), actual=p_issue.get('actual'), expected=p_issue.get('expected')))
+
+    custom_res = None
+    custom_cfg = options.get('customRules') if isinstance(options, dict) else None
+    if isinstance(custom_cfg, dict) and custom_cfg.get('enabled'):
+        custom_res = evaluate_custom_rules(
+            custom_cfg,
+            frame_count=rgb_metrics['count'],
+            fps=rgb_metrics['hz'] or 40.0,
+            cameras=['rgb'],
+            state=umi_state if 'umi_state' in locals() else None,
+            action=None,
+            feature_names=['x', 'y', 'z', 'qx', 'qy', 'qz', 'qw', 'gripper'],
+        )
+
     status = 'invalid' if any(item.get('severity') == '高' for item in issues) else 'warning' if issues else 'verified'
     metrics = {
         'cameraFrames': rgb_metrics['count'], 'cameraFps': rgb_metrics['hz'], 'cameraSpanSeconds': rgb_metrics['spanSeconds'], 'cameraMaxGapMs': rgb_metrics['maxGapMs'],
@@ -493,6 +662,7 @@ def check_umi_session(asset, options):
     return {
         'status': status, 'profile': 'umi-session-v1', 'sessionId': asset.get('sessionId'),
         'taskName': asset.get('taskName'), 'issues': issues, 'limitations': limitations, 'metrics': metrics,
+        'physics': physics, 'visual': video.get('visual'), 'customRules': custom_res,
         'sync': {'startOffsetMs': start_offset_ms, 'endOffsetMs': end_offset_ms}, 'sourceQualityStatus': ui.get('quality_status'), 'canProcess': ui.get('can_process'),
     }
 
@@ -585,10 +755,10 @@ def _single_report(task, options, actual_sha256):
     role = task.get('role')
     entry = {}
     if role == 'trajectory' and extension in ('.h5', '.hdf5'):
-        entry['hdf5'] = check_hdf5(path, options.get('hdf5', options), task.get('expectedSha256'), actual_sha256)
+        entry['hdf5'] = _strip_internal_hdf5(check_hdf5(path, options.get('hdf5', options), task.get('expectedSha256'), actual_sha256))
         entry['structure'] = _structure_from_hdf5(entry['hdf5'])
     elif role == 'trajectory' and extension == '.parquet':
-        entry['schema'] = check_file(path, metadata.get('features'), metadata.get('fps'))
+        entry['schema'] = check_file(path, metadata.get('features'), metadata.get('fps'), options.get('physics', options), options.get('customRules'))
     elif extension in ('.mp4', '.mov', '.webm', '.avi'):
         entry['media'] = check_video(path, options)
     elif extension in ('.json', '.jsonl'):
@@ -694,7 +864,8 @@ def inspect(manifest, jobs=None, cache_dir=None):
         if error:
             result['error'] = error
         elif group['kind'] == 'sequence':
-            result['hdf5'] = aggregate_hdf5_members(asset['members'], [entry['report'] for entry in entries], options.get('hdf5', options), asset.get('id'))
+            seq_options = {**(options.get('hdf5') if isinstance(options.get('hdf5'), dict) else options), 'physics': options.get('physics', options), 'visual': options.get('visual', options), 'customRules': options.get('customRules')}
+            result['hdf5'] = aggregate_hdf5_members(asset['members'], [entry['report'] for entry in entries], seq_options, asset.get('id'))
             result['structure'] = _structure_from_hdf5(result['hdf5'])
         else:
             result.update(entries[0]['report'])
@@ -702,6 +873,15 @@ def inspect(manifest, jobs=None, cache_dir=None):
     # Match by declared bundle, Episode stem and view; never assume a camera count.
     by_id = {item['id']: item for item in results}
     enrich_hdf5_sequences(assets, by_id, options.get('hdf5', options))
+    # 同批次硬件伺服延迟自动标定（按 bundleId 分组）
+    bundle_physics = {}
+    for asset in assets:
+        report = by_id.get(asset['id']) or {}
+        phys = (report.get('schema') or {}).get('physics') or (report.get('hdf5') or {}).get('physics')
+        if isinstance(phys, dict):
+            bundle_physics.setdefault(asset.get('bundleId') or '__default__', []).append(phys)
+    for group_reports in bundle_physics.values():
+        calibrate_cohort_servo_lag(group_reports)
     for asset in assets:
         report = by_id[asset['id']]
         if 'media' not in report: continue

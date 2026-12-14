@@ -6,7 +6,7 @@
 
 **Windows 本地 / 局域网运行 · Node.js 服务端 · Python 数据转换 · V6 流程模板**
 
-**GitHub 稳定快照：`v3.7.0` · 2026-12-03 · 支持从 `1fb00bd` 快进升级**
+**GitHub 稳定快照：`v3.8.0` · 2026-12-14 · 支持从 `1fb00bd` 快进升级**
 
 [界面预览](#界面预览) · [本轮升级](#本轮升级) · [业务流程](#业务流程) · [快速开始](#快速开始) · [输出格式](#输出格式) · [升级旧版本](docs/UPGRADE.md) · [测试与证据](#测试与证据)
 
@@ -19,12 +19,13 @@
 | 工作环节 | 当前实现 |
 | --- | --- |
 | 文件夹接入 | 浏览器上传与服务端目录导入；自动识别 UMI Session、逐帧 HDF5、LeRobot、MCAP、Parquet 和三组数据包 |
-| 批次工作台 | 聚合文件完整性、质检、问题、审核和验收门禁，并展示 V6 节点可用状态 |
-| 质量检测 | 服务端规则检查、质检批次、问题证据；LeRobot / Parquet 深度检查需要 Python 环境 |
+| 批次工作台 | 聚合文件完整性、质检、问题、审核和验收门禁，内置**具身批次诊断看板**（Layer-3 运动学成败初筛、Layer-4 多模态动作冲突、8×8 工作空间覆盖热力图、多样性引导去重）与 V6 节点状态 |
+| 质量检测 | 服务端并行质检（多进程 + `work/.qc-cache` 内容寻址缓存），覆盖 8 项物理动力学质检（死锁静止、拓扑感知单帧毛刺、首尾发呆、SPARC/LDJ 平滑度、夹爪抽搐、State-Action 滞后与同批次硬件延迟标定、卡停堵转、关节限位饱和）、3 项纯 NumPy 视觉可用性检查（模糊/过曝/遮挡）及零代码声明式自定义厂规 |
+| 可逆修片（Refinery） | 在 Episode 详情抽屉实时预览毛刺修复（四元数 SLERP / 欧拉角最短弧 / 夹爪保护）、滞后对齐、几何保真 Savitzky-Golay 平滑与首尾裁剪效果，并以 JSON Recipe 保存；原盘文件零修改，导出 LeRobot / MCAP / Zarr 时生效并写入溯源清单 |
 | 问题处理 | 按资产定位检测项，分配处置、填写说明、执行复检；保留问题状态与处理记录 |
 | 标注与审核 | 自动解析 `annotations.jsonl`、LeRobot `episodes.jsonl` / `tasks.jsonl` 并按 Episode 继承；未覆盖范围才进入“选择范围 → 统一标准 → 批量送审 → 异常处理/审核” |
 | 任务中心 | 按生产任务或数据包展示上传、清洗、质检、标注、转换全流程进度，同时保留后台执行任务、业务待办、失败重试和执行日志 |
-| Episode 预览 | HDF5 四路同步预览；UMI 将浏览器不兼容的 `mpeg4` 按需转码为 H.264 单机位预览 |
+| Episode 预览 | HDF5 质检后自动生成四路同步预览；UMI 将浏览器不兼容的 `mpeg4` 转码为 H.264 单机位预览 |
 | 多视角验收 | 从数据集声明或目录提取相机集合，逐 Episode 检查轨迹与视频对应关系 |
 | 格式转换与交付 | 在已验收批次上生成 LeRobot v3.0 训练交付，并用官方 LeRobot 0.4.4 Dataset 与 DataLoader 验证；同时保留 MCAP、Zarr v2 交换格式 |
 | 大型 HDF5 遥操包 | 服务端目录导入按 Episode 聚合逐帧 HDF5，不把每帧登记成资产；支持直接映射为 LeRobot v3.0 |
@@ -269,15 +270,17 @@ UMI Session 同样记录逐文件 SHA-256；历史清单由后台溯源任务原
 | 官方加载、DataLoader、轨迹回读、缺视角 / 时间戳倒序拒绝 | [转换器测试](tests/test_delivery_convert.py)、[官方验证器](tools/official_lerobot.py) |
 | TeleUMI Session 聚合、时序质检、标注验收与 LeRobot v3.0 交付 | [UMI 导入测试](tests/umi-session-import.test.js)、[UMI 交付测试](tests/umi-session-delivery.test.js)、[UMI 转换器测试](tests/test_umi_convert.py) |
 | 质检并行与缓存不改变结论、缓存按内容失效 | [生产检查测试](tests/test_production_check.py) |
+| 具身物理动力学（8 项）与纯 NumPy 视觉可用性（3 项）及同批次硬件滞后标定 | [物理与视觉质检测试](tests/test_embodied_physics_visual.py) |
+| 批次级成败初筛、多模态动作冲突、8×8 工作空间覆盖热力图与多样性去重 | [批次诊断测试](tests/test_dataset_diagnostics.py) |
+| 拓扑感知可逆修片（SLERP/最短弧/夹爪保护）、交付集成与声明式自定义厂规 | [修片与厂规测试](tests/test_signal_remedies_and_custom_rules.py)、[诊断与修片接口测试](tests/embodied-diagnostics-remedies-api.test.js) |
 
-2026-12-14 本地复核结果：**66 项 Node 测试 + 23 项 Python 测试通过**，常规 Python 环境中 2 项官方 LeRobot 交付测试按依赖条件跳过；官方 LeRobot 0.4.4 环境中的 HDF5/UMI→v3.0、源数值逐帧回读、路径脱敏和独立 ZIP 验包测试通过。测试与结构验证不代表具体训练效果已经验收。
+2026-12-14 本地复核结果：**67 项 Node 测试 + 41 项 Python 测试通过**（常规 Python 环境中 3 项需官方 LeRobot/Pillow 依赖的测试按条件跳过）；官方 LeRobot 0.4.4 环境中的 HDF5/UMI→v3.0、源数值逐帧回读、路径脱敏和独立 ZIP 验包测试通过。测试与结构验证不代表具体训练效果已经验收。
 
 ```powershell
 node --check serve.js
 node --check assets\extensions.js
 node --test tests/*.test.js
-.\runtime\python\Scripts\python.exe -m unittest discover -s tests -p test_delivery_convert.py -v
-.\runtime\python\Scripts\python.exe -m unittest discover -s tests -p test_production_check.py -v
+.\runtime\python\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 ## 数据存储与部署范围

@@ -8,6 +8,9 @@ import math
 from pathlib import Path
 import re
 
+from channel_semantics import align_quaternion_signs
+from physics_qc import analyze_episode_physics
+
 
 def natural_key(value):
     return [int(part) if part.isdigit() else part.lower() for part in re.split(r'(\d+)', str(value))]
@@ -169,10 +172,11 @@ def load_hdf5(manifest_path: Path, maximum: int):
     groups = [group for group in groups if group['channelIds']]
     duration = relative_times[-1] if relative_times else None
     fps = round((len(times) - 1) / duration, 6) if duration and duration > 0 else None
+    physics = analyze_episode_physics(state_joints, action_joints, fps or 20.0)
     return {
         'ok': True, 'profile': 'hdf5-teleop-signals-v1', 'frameCount': len(times), 'fps': fps,
         'durationSeconds': duration, 'times': [relative_times[index] for index in make_channel.indexes],
-        'channels': channels, 'groups': groups,
+        'channels': channels, 'groups': groups, 'physics': physics,
         'coordinate': {'frame': 'source_native', 'verified': False, 'unit': 'unknown', 'note': 'HDF5 未提供关节单位及主从基座坐标定义，曲线按源文件原始数值显示。'},
         'warnings': ['未提供关节单位；未验证主从基座、末端工具坐标和相机外参。'],
     }
@@ -188,6 +192,7 @@ def load_umi(manifest_path: Path, maximum: int):
     vive_time = np.asarray([float(row['timestamp_ns']) for row in vive], dtype=np.float64)
     clamp_time = np.asarray([float(row['timestamp_ns']) for row in clamp], dtype=np.float64)
     pose = np.asarray([[float(row[key]) for key in ('x_m', 'y_m', 'z_m', 'qx', 'qy', 'qz', 'qw')] for row in vive], dtype=np.float64)
+    pose[:, 3:7] = align_quaternion_signs(pose[:, 3:7])
     grip = np.asarray([float(row['value']) for row in clamp], dtype=np.float64)
     pose = interpolate(vive_time, pose, rgb_time)
     norms = np.linalg.norm(pose[:, 3:7], axis=1)
@@ -213,9 +218,10 @@ def load_umi(manifest_path: Path, maximum: int):
     indexes = make_channel.indexes
     duration = relative_times[-1] if relative_times else None
     fps = round((len(rgb_time) - 1) / duration, 6) if duration and duration > 0 else None
+    physics = analyze_episode_physics(state, None, fps or 40.0, feature_names=names, gripper_series=[grip], check_lag_and_stall=False)
     return {
         'ok': True, 'profile': 'umi-tracking-signals-v1', 'frameCount': len(rgb_time), 'fps': fps,
-        'durationSeconds': duration, 'times': [relative_times[index] for index in indexes], 'channels': channels, 'groups': group_defs,
+        'durationSeconds': duration, 'times': [relative_times[index] for index in indexes], 'channels': channels, 'groups': group_defs, 'physics': physics,
         'trajectory': {
             'positions': [[finite_number(state[index, axis]) for axis in range(3)] for index in indexes],
             'quaternions': [[finite_number(state[index, axis]) for axis in range(3, 7)] for index in indexes],

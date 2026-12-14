@@ -17,6 +17,9 @@ test('Episode browser renders every external camera in one synchronized grid', (
   assert.match(source, /externalVideoRetry/);
   assert.match(source, /episodeFullscreen/);
   assert.match(source, /requestFullscreen/);
+  assert.match(source, /hasEpisodeMediaSource/);
+  assert.match(source, /generatedPreview\?episodePreviewMarkup/);
+  assert.match(source, /previewJobs/);
   assert.doesNotMatch(source, /episodeVideoSelect/);
   assert.match(styles, /\.external-multiview-grid/);
   assert.match(styles, /\.external-video-card video/);
