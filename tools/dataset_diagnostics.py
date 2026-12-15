@@ -155,6 +155,7 @@ def compute_outcome_triage(episodes: list[dict[str, Any]]) -> dict[str, Any]:
             })
             continue
         n_f, s_dim = int(s_mat.shape[0]), int(s_mat.shape[1])
+        effective_frames = int(ep.get("frameCount") or n_f) if ep.get("strided") else n_f
         grip_ptp = 0.0
         grip_series: list[np.ndarray] = []
         a_valid = a_mat if (a_mat is not None and a_mat.shape == s_mat.shape and bool(np.isfinite(a_mat).all())) else None
@@ -177,7 +178,7 @@ def compute_outcome_triage(episodes: list[dict[str, Any]]) -> dict[str, Any]:
         terminal_pose = s_mat[-min(3, n_f) :].mean(axis=0)
         by_task.setdefault(task, []).append({
             "assetId": ep["assetId"], "episodeIndex": ep.get("episodeIndex"),
-            "task": task, "nFrames": n_f, "durationS": n_f / safe_fps,
+            "task": task, "nFrames": effective_frames, "durationS": effective_frames / safe_fps,
             "validKinematics": True, "sDim": s_dim,
             "gripPtp": grip_ptp, "gripSeries": grip_series,
             "pathLen": path_len, "terminalPose": terminal_pose,
@@ -639,21 +640,55 @@ def _load_parquet_episodes(entry: dict[str, Any]) -> list[dict[str, Any]]:
     }]
 
 
-def _load_hdf5_sequence_episode(entry: dict[str, Any]) -> dict[str, Any]:
+def _select_strided_indices(total: int, max_frames: int) -> list[int]:
+    if max_frames <= 0 or total <= max_frames:
+        return list(range(total))
+    edge = 8 if max_frames >= 24 else max(1, max_frames // 4)
+    head = min(edge, total)
+    tail = min(edge, max(0, total - head))
+    picks: set[int] = set(range(head)) | set(range(total - tail, total))
+    remaining = max(0, max_frames - len(picks))
+    if remaining > 0 and total > head + tail:
+        mid = np.linspace(head, total - tail - 1, remaining).round().astype(int).tolist()
+        picks.update(int(i) for i in mid)
+    return sorted(picks)
+
+
+def _load_hdf5_sequence_episode(entry: dict[str, Any], max_frames_per_episode: int = 96) -> dict[str, Any]:
     import h5py
-    members = entry.get("members") or []
-    times, s_rows, a_rows = [], [], []
-    for member in members:
+    members = list(entry.get("members") or [])
+    trim = entry.get("trim")
+    if isinstance(trim, dict) and members:
+        n_all = len(members)
+        start = max(0, min(n_all - 1, int(trim.get("startFrame") or 0)))
+        end = int(trim["endFrame"]) if trim.get("endFrame") is not None else (n_all - 1)
+        end = max(start, min(n_all - 1, end))
+        if end > start:
+            members = members[start : end + 1]
+    total_frames = len(members)
+    limit = int(entry.get("maxFramesPerEpisode") if entry.get("maxFramesPerEpisode") is not None else max_frames_per_episode)
+    indices = _select_strided_indices(total_frames, limit)
+    strided = len(indices) < total_frames
+    times, s_rows, a_rows, sampled_indices = [], [], [], []
+    for idx in indices:
+        member = members[idx]
         with h5py.File(member["path"], "r") as handle:
+            t_val = None
             if "timestamps" in handle:
-                times.append(float(np.asarray(handle["timestamps"][()]).reshape(-1)[0]))
-            if "puppet/joint_position" in handle:
-                s_rows.append(np.asarray(handle["puppet/joint_position"][()], dtype=np.float64).reshape(-1))
-            if "master/joint_position" in handle:
-                a_rows.append(np.asarray(handle["master/joint_position"][()], dtype=np.float64).reshape(-1))
+                t_val = float(np.asarray(handle["timestamps"][()]).reshape(-1)[0])
+            s_val = np.asarray(handle["puppet/joint_position"][()], dtype=np.float64).reshape(-1) if "puppet/joint_position" in handle else None
+            a_val = np.asarray(handle["master/joint_position"][()], dtype=np.float64).reshape(-1) if "master/joint_position" in handle else None
+            if t_val is not None:
+                times.append((idx, t_val))
+            if s_val is not None:
+                s_rows.append(s_val)
+                sampled_indices.append(idx)
+            if a_val is not None:
+                a_rows.append(a_val)
     fps = entry.get("fps")
     if not fps and len(times) >= 2:
-        deltas = [r - l for l, r in zip(times, times[1:]) if r > l]
+        adjacent = [r_t - l_t for (l_i, l_t), (r_i, r_t) in zip(times, times[1:]) if r_i == l_i + 1 and r_t > l_t]
+        deltas = adjacent if adjacent else [(r_t - l_t) / max(1, r_i - l_i) for (l_i, l_t), (r_i, r_t) in zip(times, times[1:]) if r_t > l_t and r_i > l_i]
         if deltas:
             med_dt = float(np.median(deltas))
             fps = (1000.0 / med_dt) if med_dt > 2.0 else (1.0 / med_dt)
@@ -662,8 +697,9 @@ def _load_hdf5_sequence_episode(entry: dict[str, Any]) -> dict[str, Any]:
     return {
         "assetId": entry["assetId"], "episodeIndex": entry.get("episodeIndex"),
         "task": entry.get("task") or "default", "score": entry.get("score"),
-        "fps": fps or 20.0, "frameCount": len(s_rows),
-        "featureNames": entry.get("featureNames"), "trim": entry.get("trim"),
+        "fps": fps or 20.0, "frameCount": total_frames if strided else len(s_rows),
+        "sampledFrameCount": len(s_rows), "strided": strided,
+        "featureNames": entry.get("featureNames"), "trim": None,
         "state": state, "action": action,
     }
 
@@ -701,13 +737,14 @@ def _load_umi_episode(entry: dict[str, Any]) -> dict[str, Any]:
 def run_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
     loaded = []
     skipped = []
+    max_frames_per_ep = int(manifest.get("maxFramesPerEpisode") if manifest.get("maxFramesPerEpisode") is not None else 96)
     for entry in manifest.get("episodes") or []:
         try:
             kind = entry.get("kind")
             if kind == "parquet":
                 loaded.extend(_load_parquet_episodes(entry))
             elif kind == "hdf5_sequence":
-                loaded.append(_load_hdf5_sequence_episode(entry))
+                loaded.append(_load_hdf5_sequence_episode(entry, max_frames_per_episode=max_frames_per_ep))
             elif kind == "umi":
                 loaded.append(_load_umi_episode(entry))
             else:
@@ -716,16 +753,28 @@ def run_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
             skipped.append({"assetId": entry.get("assetId"), "reason": str(error)})
     result = analyze_dataset_diagnostics(loaded, has_cameras=bool(manifest.get("hasCameras")))
     result["skipped"] = skipped
+    result["stridedEpisodeCount"] = sum(1 for item in loaded if item.get("strided"))
     return result
 
 
 if __name__ == "__main__":
+    import os
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=True)
+    parser.add_argument("--output", default="", help="Optional JSON output file path to bypass stdout buffer limits")
     args = parser.parse_args()
     try:
         payload = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
-        print(json.dumps(run_manifest(payload), ensure_ascii=True, allow_nan=False))
+        result = run_manifest(payload)
+        if args.output:
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+            tmp_path.write_text(json.dumps(result, ensure_ascii=True, allow_nan=False), encoding="utf-8")
+            os.replace(tmp_path, out_path)
+            print(json.dumps({"ok": True, "output": str(out_path), "episodeCount": result.get("episodeCount", 0)}, ensure_ascii=True))
+        else:
+            print(json.dumps(result, ensure_ascii=True, allow_nan=False))
     except Exception as error:
         print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=True))
         raise SystemExit(1)

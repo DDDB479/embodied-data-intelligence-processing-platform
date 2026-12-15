@@ -4,11 +4,12 @@ const { parentPort, workerData } = require('node:worker_threads');
 try {
   const kind = String(workerData?.kind || '');
   const rootPath = String(workerData?.rootPath || '');
+  const options = workerData?.options && typeof workerData.options === 'object' ? workerData.options : {};
   let scan;
   if (kind === 'umi-session') {
-    scan = require(path.join(__dirname, 'umi-data.cjs')).scanUmiRoot(rootPath);
+    scan = require(path.join(__dirname, 'umi-data.cjs')).scanUmiRoot(rootPath, options);
   } else if (kind === 'hdf5-sequence') {
-    scan = require(path.join(__dirname, 'hdf5-sequence.cjs')).scanHdf5SequenceRoot(rootPath);
+    scan = require(path.join(__dirname, 'hdf5-sequence.cjs')).scanHdf5SequenceRoot(rootPath, options);
   } else {
     throw new Error(`Unsupported directory scan type: ${kind}`);
   }

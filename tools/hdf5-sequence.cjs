@@ -3,6 +3,26 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const HDF5_EXTENSIONS = new Set(['.h5', '.hdf5']);
+const MAX_ALLOWED_SCAN_FILES = 5000000;
+
+function isWithinRoot(candidate, rootDir, { allowEqual = false } = {}) {
+  let resolvedRoot = path.resolve(rootDir);
+  let resolvedCandidate = path.resolve(candidate);
+  if (process.platform === 'win32') {
+    resolvedRoot = resolvedRoot.toLowerCase();
+    resolvedCandidate = resolvedCandidate.toLowerCase();
+  }
+  if (resolvedCandidate === resolvedRoot) return allowEqual;
+  const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+  return resolvedCandidate.startsWith(prefix);
+}
+
+function safeRootName(rootPath) {
+  const base = path.basename(rootPath);
+  if (base) return base;
+  const cleaned = String(rootPath || '').replace(/[\\/:]+/g, '_').replace(/^_+|_+$/g, '');
+  return cleaned || 'nas-root';
+}
 
 function naturalCompare(left, right) {
   return String(left).localeCompare(String(right), undefined, { numeric: true, sensitivity: 'base' });
@@ -41,7 +61,9 @@ function scanHdf5SequenceRoot(input, options = {}) {
   const rootPath = path.resolve(normalized);
   const stat = fs.statSync(rootPath);
   if (!stat.isDirectory()) throw new Error('服务端数据路径必须是目录');
-  const maxFiles = Math.max(1, Math.min(Number(options.maxFiles || 250000), 250000));
+  const maxFiles = Math.max(1, Math.min(Number(options.maxFiles || process.env.MAX_SCAN_FILES || 250000), MAX_ALLOWED_SCAN_FILES));
+  const indexMode = String(options.indexMode || 'strict').toLowerCase() === 'fast' ? 'fast' : 'strict';
+  const provenanceVersion = indexMode === 'fast' ? 'metadata-index-v1' : 'content-sha256-v1';
   const files = [];
 
   function walk(directory) {
@@ -57,34 +79,50 @@ function scanHdf5SequenceRoot(input, options = {}) {
       if (!entry.isFile() || !HDF5_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
       const info = fs.statSync(absolutePath);
       if (!info.isFile() || info.size <= 0) continue;
-      files.push({ absolutePath, relativePath: path.relative(rootPath, absolutePath).replaceAll('\\', '/'), size: info.size, mtimeMs: Math.trunc(info.mtimeMs), sha256: sha256File(absolutePath) });
-      if (files.length > maxFiles) throw new Error(`目录内 HDF5 文件超过 ${maxFiles} 个，请缩小导入目录`);
+      files.push({
+        absolutePath,
+        relativePath: path.relative(rootPath, absolutePath).replaceAll('\\', '/'),
+        size: info.size,
+        mtimeMs: Math.trunc(info.mtimeMs),
+        sha256: indexMode === 'fast' ? null : sha256File(absolutePath),
+      });
+      if (files.length > maxFiles) throw new Error(`目录内 HDF5 文件超过 ${maxFiles} 个，请分批导入或在设置/MAX_SCAN_FILES 中调高上限`);
     }
   }
 
   walk(rootPath);
   if (!files.length) throw new Error('目录内没有可导入的 HDF5 文件');
+  const rootName = safeRootName(rootPath);
   const grouped = new Map();
   for (const file of files) {
     const parent = path.posix.dirname(file.relativePath);
-    const relativePath = parent === '.' ? path.basename(rootPath) : parent;
+    const relativePath = parent === '.' ? rootName : parent;
     if (!grouped.has(relativePath)) grouped.set(relativePath, []);
     grouped.get(relativePath).push(file);
   }
   const episodes = [...grouped.entries()].map(([relativePath, members], index) => {
     members.sort((left, right) => naturalCompare(path.posix.basename(left.relativePath), path.posix.basename(right.relativePath)));
-    const prefixed = members.map(member => ({ relativePath: path.posix.relative(relativePath, member.relativePath), size: member.size, mtimeMs: member.mtimeMs, sha256: member.sha256 }));
+    const isRootEpisode = members.every(member => path.posix.dirname(member.relativePath) === '.');
+    const prefixed = members.map(member => ({
+      relativePath: isRootEpisode ? path.posix.basename(member.relativePath) : path.posix.relative(relativePath, member.relativePath),
+      size: member.size,
+      mtimeMs: member.mtimeMs,
+      sha256: member.sha256,
+    }));
+    const directory = isRootEpisode ? rootPath : path.resolve(rootPath, ...relativePath.split('/'));
     return {
       episodeIndex: index,
       relativePath,
       name: path.posix.basename(relativePath),
-      directory: path.resolve(rootPath, ...relativePath.split('/')),
+      directory,
       fileCount: members.length,
       totalBytes: members.reduce((sum, member) => sum + member.size, 0),
       firstFile: members[0].relativePath,
       lastFile: members[members.length - 1].relativePath,
       fingerprints: sequenceFingerprint(prefixed),
       metadataFingerprint: metadataFingerprint(prefixed),
+      indexMode,
+      provenanceVersion,
       files: members,
     };
   }).sort((left, right) => naturalCompare(left.relativePath, right.relativePath));
@@ -92,8 +130,10 @@ function scanHdf5SequenceRoot(input, options = {}) {
   return {
     schemaVersion: 1,
     profile: 'hdf5-frame-sequence-v1',
+    indexMode,
+    provenanceVersion,
     rootPath,
-    rootName: path.basename(rootPath),
+    rootName,
     fileCount: files.length,
     totalBytes: files.reduce((sum, file) => sum + file.size, 0),
     episodeCount: episodes.length,
@@ -103,9 +143,14 @@ function scanHdf5SequenceRoot(input, options = {}) {
 
 function buildSequenceManifest(scan, episode, metadata = {}) {
   if (!scan || !episode) throw new Error('缺少 HDF5 序列扫描结果');
+  const isRootEpisode = path.resolve(episode.directory) === path.resolve(scan.rootPath);
+  const indexMode = episode.indexMode || scan.indexMode || (episode.files.every(file => /^[a-f0-9]{64}$/.test(String(file.sha256 || ''))) ? 'strict' : 'fast');
+  const provenanceVersion = episode.provenanceVersion || scan.provenanceVersion || (indexMode === 'fast' ? 'metadata-index-v1' : 'content-sha256-v1');
   return {
     schemaVersion: 1,
     profile: scan.profile,
+    indexMode,
+    provenanceVersion,
     sourceRoot: scan.rootPath,
     relativePath: episode.relativePath,
     directory: episode.directory,
@@ -117,7 +162,7 @@ function buildSequenceManifest(scan, episode, metadata = {}) {
     fingerprint: episode.fingerprints,
     metadataFingerprint: episode.metadataFingerprint,
     files: episode.files.map(file => ({
-      relativePath: path.posix.relative(episode.relativePath, file.relativePath),
+      relativePath: isRootEpisode ? path.posix.basename(file.relativePath) : path.posix.relative(episode.relativePath, file.relativePath),
       sourceRelativePath: file.relativePath,
       size: file.size,
       mtimeMs: file.mtimeMs,
@@ -131,33 +176,41 @@ function readSequenceManifest(manifestPath) {
   const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
   if (manifest.profile !== 'hdf5-frame-sequence-v1' || !Array.isArray(manifest.files) || !manifest.files.length) throw new Error('HDF5 序列清单无效');
   const sourceRoot = path.resolve(manifest.sourceRoot);
-  const members = manifest.files.map(item => {
+  const planned = manifest.files.map(item => {
     const relativePath = String(item.relativePath || '').replaceAll('\\', '/');
     const sourceRelativePath = String(item.sourceRelativePath || '').replaceAll('\\', '/');
     if (!relativePath || !sourceRelativePath || sourceRelativePath.startsWith('/') || sourceRelativePath.split('/').includes('..')) throw new Error('HDF5 序列清单包含非法路径');
     const absolutePath = path.resolve(sourceRoot, ...sourceRelativePath.split('/'));
-    if (!absolutePath.startsWith(sourceRoot + path.sep)) throw new Error('HDF5 序列文件越过源目录');
-    if (!fs.existsSync(absolutePath)) throw new Error(`HDF5 序列文件不存在：${sourceRelativePath}`);
+    if (!isWithinRoot(absolutePath, sourceRoot)) throw new Error('HDF5 序列文件越过源目录');
     return { ...item, relativePath, sourceRelativePath, absolutePath };
   });
-  const episodeDirectory = path.resolve(manifest.directory || members[0].absolutePath);
-  if (episodeDirectory !== sourceRoot && !episodeDirectory.startsWith(sourceRoot + path.sep)) throw new Error('HDF5 Episode 目录越过源根目录');
-  const expectedNames = new Set(members.map(member => member.relativePath));
+  const episodeDirectory = path.resolve(manifest.directory || path.dirname(planned[0].absolutePath));
+  if (!isWithinRoot(episodeDirectory, sourceRoot, { allowEqual: true })) throw new Error('HDF5 Episode 目录越过源根目录');
   const actual = fs.readdirSync(episodeDirectory, { withFileTypes: true })
     .filter(entry => entry.isFile() && HDF5_EXTENSIONS.has(path.extname(entry.name).toLowerCase()))
     .map(entry => {
       const absolutePath = path.join(episodeDirectory, entry.name);
       const stat = fs.statSync(absolutePath);
       return { relativePath: entry.name, absolutePath, size: stat.size, mtimeMs: Math.trunc(stat.mtimeMs) };
-    }).filter(file => file.size > 0)
+    }).filter(entry => entry.size > 0)
     .sort((left, right) => naturalCompare(left.relativePath, right.relativePath));
-  const actualNames = new Set(actual.map(file => file.relativePath));
+  const actualByPath = new Map(actual.map(entry => [entry.absolutePath, entry]));
+  const members = planned.map(item => {
+    const found = actualByPath.get(item.absolutePath);
+    if (!found && !fs.existsSync(item.absolutePath)) throw new Error(`HDF5 序列文件不存在：${item.sourceRelativePath}`);
+    return found ? { ...item, size: found.size, mtimeMs: found.mtimeMs } : item;
+  });
+  const expectedNames = new Set(members.map(member => member.relativePath));
+  const actualNames = new Set(actual.map(entry => entry.relativePath));
   const missingFiles = [...expectedNames].filter(name => !actualNames.has(name));
   const extraFiles = [...actualNames].filter(name => !expectedNames.has(name));
   const actualMetadataFingerprint = metadataFingerprint(actual);
   const expectedMetadataFingerprint = manifest.metadataFingerprint || manifest.fingerprint;
   const changed = missingFiles.length > 0 || extraFiles.length > 0 || actualMetadataFingerprint !== expectedMetadataFingerprint;
-  return { ...manifest, sourceRoot, directory: episodeDirectory, file, members, currentFingerprint: changed ? actualMetadataFingerprint : manifest.fingerprint, actualMetadataFingerprint, missingFiles, extraFiles, changed };
+  const hasAllHashes = members.every(member => /^[a-f0-9]{64}$/.test(String(member.sha256 || '')));
+  const provenanceVersion = manifest.provenanceVersion || (hasAllHashes ? 'content-sha256-v1' : 'legacy-metadata-v1');
+  const indexMode = manifest.indexMode || (provenanceVersion === 'metadata-index-v1' ? 'fast' : 'strict');
+  return { ...manifest, indexMode, provenanceVersion, sourceRoot, directory: episodeDirectory, file, members, currentFingerprint: changed ? actualMetadataFingerprint : manifest.fingerprint, actualMetadataFingerprint, missingFiles, extraFiles, changed };
 }
 
-module.exports = { HDF5_EXTENSIONS, naturalCompare, sha256File, metadataFingerprint, sequenceFingerprint, scanHdf5SequenceRoot, buildSequenceManifest, readSequenceManifest };
+module.exports = { HDF5_EXTENSIONS, MAX_ALLOWED_SCAN_FILES, isWithinRoot, safeRootName, naturalCompare, sha256File, metadataFingerprint, sequenceFingerprint, scanHdf5SequenceRoot, buildSequenceManifest, readSequenceManifest };

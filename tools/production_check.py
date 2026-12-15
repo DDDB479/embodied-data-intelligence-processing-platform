@@ -15,6 +15,8 @@ from physics_qc import analyze_episode_physics, calibrate_cohort_servo_lag
 from visual_qc import compute_frame_visual_metrics, evaluate_visual_sequence
 
 CACHE_FORMAT = 'production-evidence-v4'
+HDF5_IN_MEMORY_MAX_BYTES = 32 * 1024 * 1024
+TIMESTAMPS_FULL_LIMIT = 256
 
 
 def _compute_tool_fingerprint():
@@ -42,6 +44,15 @@ def stream_sha256(path, chunk_size=1024 * 1024):
 
 def _cache_key(options, file_sha256, scope='', expected_sha256=None):
     payload = ':'.join([CACHE_FORMAT, TOOL_FINGERPRINT, scope, str(expected_sha256 or ''), json.dumps(options, sort_keys=True, ensure_ascii=True, default=str), file_sha256])
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _meta_cache_key(options, file_path, file_size, mtime_ns, scope='', expected_sha256=None):
+    payload = ':'.join([
+        CACHE_FORMAT, TOOL_FINGERPRINT, 'meta:' + scope,
+        str(Path(file_path).resolve()), str(int(file_size)), str(int(mtime_ns)),
+        str(expected_sha256 or ''), json.dumps(options, sort_keys=True, ensure_ascii=True, default=str),
+    ])
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
@@ -229,16 +240,23 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
         metrics['depthZeroRatioMax'] = max(zero_ratios)
 
 
-def check_hdf5(path, options, expected_sha256=None, actual_sha256=None):
+def check_hdf5(path, options, expected_sha256=None, actual_sha256=None, raw_bytes=None):
     import h5py
     import numpy as np
     path = Path(path)
     issues, limitations, datasets = [], [], {}
     metrics = {'nonFiniteValues': 0, 'constantDatasets': [], 'optionalConstantDatasets': [], 'sampleCount': 0}
-    source_sha256 = actual_sha256 or (stream_sha256(path) if expected_sha256 else None)
+    if actual_sha256 is not None:
+        source_sha256 = actual_sha256
+    elif raw_bytes is not None:
+        source_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    elif expected_sha256:
+        source_sha256 = stream_sha256(path)
+    else:
+        source_sha256 = None
     hash_issue = hdf5_issue('source_sha256', '源 HDF5 SHA-256 与导入清单不一致', field='sha256', actual=source_sha256, expected=expected_sha256) if expected_sha256 and source_sha256 != expected_sha256 else None
     try:
-        handle = h5py.File(str(path), 'r')
+        handle = h5py.File(io.BytesIO(raw_bytes), 'r') if raw_bytes is not None else h5py.File(str(path), 'r')
     except Exception as error:
         issue = hdf5_issue('hdf5_open', f'HDF5 无法打开：{error}')
         return {'status': 'invalid', 'profile': HDF5_PROFILE, 'issues': [issue, *([hash_issue] if hash_issue else [])], 'limitations': [], 'metrics': metrics, 'datasets': {}, 'timestamps': [], 'sourceSha256': source_sha256}
@@ -486,10 +504,14 @@ def aggregate_hdf5_members(members, reports, options, asset_id=None):
         status = 'warning'
     else:
         status = 'verified'
+    timestamps_compacted = len(timestamps) > TIMESTAMPS_FULL_LIMIT
+    stored_timestamps = (timestamps[:16] + timestamps[-16:]) if timestamps_compacted else timestamps
     return {
         'status': status, 'profile': 'matching_cable_frames_v1',
         'issues': unique_issues, 'limitations': sorted(set(limitations)), 'metrics': metrics,
-        'datasets': datasets, 'timestamps': timestamps, 'sequence': sequence,
+        'datasets': datasets, 'timestamps': stored_timestamps,
+        **({'timestampsCompacted': True, 'timestampsCount': len(timestamps)} if timestamps_compacted else {}),
+        'sequence': sequence,
         'physics': physics, 'visual': visual, 'customRules': custom_res,
         'failedFiles': failed_files[:100], 'failedFileCount': len(failed_files),
     }
@@ -747,7 +769,7 @@ def _json_structure(path, extension):
     return {"status": "verified", "fields": sorted(fields), "recordCount": count}
 
 
-def _single_report(task, options, actual_sha256):
+def _single_report(task, options, actual_sha256, raw_bytes=None):
     path = Path(task['path'])
     relative = str(task['relativePath'])
     extension = Path(relative).suffix.lower()
@@ -755,7 +777,7 @@ def _single_report(task, options, actual_sha256):
     role = task.get('role')
     entry = {}
     if role == 'trajectory' and extension in ('.h5', '.hdf5'):
-        entry['hdf5'] = _strip_internal_hdf5(check_hdf5(path, options.get('hdf5', options), task.get('expectedSha256'), actual_sha256))
+        entry['hdf5'] = _strip_internal_hdf5(check_hdf5(path, options.get('hdf5', options), task.get('expectedSha256'), actual_sha256, raw_bytes=raw_bytes))
         entry['structure'] = _structure_from_hdf5(entry['hdf5'])
     elif role == 'trajectory' and extension == '.parquet':
         entry['schema'] = check_file(path, metadata.get('features'), metadata.get('fps'), options.get('physics', options), options.get('customRules'))
@@ -779,15 +801,46 @@ def _run_task(task):
                 'issues': [item['message'] for item in umi.get('issues', [])],
             }}}
         path = Path(task['path'])
-        actual_sha256 = stream_sha256(path)
-        if task['kind'] == 'member':
-            report = cached_check(task.get('cacheDir'), options.get('hdf5', options), actual_sha256,
-                                  lambda: check_hdf5(path, options.get('hdf5', options), task.get('expectedSha256'), actual_sha256),
-                                  scope='member', expected_sha256=task.get('expectedSha256'))
+        cache_dir = task.get('cacheDir')
+        nas_opts = options.get('nas') if isinstance(options, dict) and isinstance(options.get('nas'), dict) else {}
+        fast_cache = bool(nas_opts.get('fastCache'))
+        scope = 'member' if task['kind'] == 'member' else ('single:' + str(task.get('role') or ''))
+        scope_options = options.get('hdf5', options) if task['kind'] == 'member' else options
+        meta_key = None
+        stat_info = None
+        if fast_cache and cache_dir:
+            try:
+                stat_info = path.stat()
+                meta_key = _meta_cache_key(scope_options, path, stat_info.st_size, stat_info.st_mtime_ns, scope=scope, expected_sha256=task.get('expectedSha256'))
+                cached_meta = _cache_read(cache_dir, meta_key)
+                if isinstance(cached_meta, dict) and '_cachedReport' in cached_meta:
+                    return {'taskIndex': task['index'], 'assetId': task['assetId'], 'sourceSha256': cached_meta.get('sourceSha256'), 'report': cached_meta['_cachedReport']}
+            except Exception:
+                meta_key = None
+        is_hdf5 = task['kind'] == 'member' or (task.get('role') == 'trajectory' and Path(str(task.get('relativePath') or path.name)).suffix.lower() in ('.h5', '.hdf5'))
+        raw_bytes = None
+        if is_hdf5:
+            try:
+                file_size = stat_info.st_size if stat_info is not None else path.stat().st_size
+            except Exception:
+                file_size = 0
+            if 0 < file_size <= HDF5_IN_MEMORY_MAX_BYTES:
+                raw_bytes = path.read_bytes()
+                actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            else:
+                actual_sha256 = stream_sha256(path)
         else:
-            report = cached_check(task.get('cacheDir'), options, actual_sha256,
-                                  lambda: _single_report(task, options, actual_sha256),
-                                  scope='single:' + str(task.get('role') or ''), expected_sha256=task.get('expectedSha256'))
+            actual_sha256 = stream_sha256(path)
+        if task['kind'] == 'member':
+            report = cached_check(cache_dir, scope_options, actual_sha256,
+                                  lambda: check_hdf5(path, scope_options, task.get('expectedSha256'), actual_sha256, raw_bytes=raw_bytes),
+                                  scope=scope, expected_sha256=task.get('expectedSha256'))
+        else:
+            report = cached_check(cache_dir, scope_options, actual_sha256,
+                                  lambda: _single_report(task, options, actual_sha256, raw_bytes=raw_bytes),
+                                  scope=scope, expected_sha256=task.get('expectedSha256'))
+        if meta_key and cache_dir:
+            _cache_write(cache_dir, meta_key, {'sourceSha256': actual_sha256, '_cachedReport': report})
         return {'taskIndex': task['index'], 'assetId': task['assetId'], 'sourceSha256': actual_sha256, 'report': report}
     except Exception as error:
         return {'taskIndex': task['index'], 'assetId': task.get('assetId'), 'error': str(error)}
@@ -906,11 +959,21 @@ if __name__ == '__main__':
     parser.add_argument('--jobs', type=int, default=0, help='Parallel workers; 0 keeps the manifest/default single-process path')
     parser.add_argument('--cache-dir', default='', help='Content-addressed report cache directory')
     parser.add_argument('--no-cache', action='store_true')
+    parser.add_argument('--output', default='', help='Optional JSON output file path to bypass stdout buffer limits')
     args = parser.parse_args()
     try:
         manifest = json.loads(Path(args.manifest).read_text(encoding='utf-8'))
         cache_dir = '' if args.no_cache else args.cache_dir
-        print(json.dumps(inspect(manifest, jobs=args.jobs or None, cache_dir=cache_dir or None), ensure_ascii=True, allow_nan=False))
+        payload = inspect(manifest, jobs=args.jobs or None, cache_dir=cache_dir or None)
+        if args.output:
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = out_path.with_suffix(out_path.suffix + '.tmp')
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=True, allow_nan=False), encoding='utf-8')
+            os.replace(tmp_path, out_path)
+            print(json.dumps({"ok": True, "output": str(out_path), "fileCount": len(payload.get("files") or [])}, ensure_ascii=True))
+        else:
+            print(json.dumps(payload, ensure_ascii=True, allow_nan=False))
     except Exception as error:
         print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=True))
         raise SystemExit(1)

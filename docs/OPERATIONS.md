@@ -53,6 +53,42 @@ UMI 当前只有 VIVE Tracker 位姿，未提供 Tracker 到工具中心的刚�
 
 16 个真实视频 Episode（69MB）实测：单进程 10.08s、默认并行 3.54s、热缓存 0.51s；240 帧逐帧 HDF5 Episode 从 11.5s 降到 2.54s，热缓存 0.50s。串行、并行和缓存命中的输出逐字节一致，`/health` 的 `qcJobs`、`qcCache` 字段反映当前配置。
 
+### NAS 挂载与 TB 级高性能服务器部署
+
+当平台部署在多核服务器并挂载 NAS（支持映射盘符如 `Z:\`、子目录如 `Z:\embodied\batch_01` 或 UNC 路径如 `\\nas\share\dataset`）处理 TB 级逐帧 HDF5 时，建议启用冷热分层与 NAS 加速配置：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `DATA_WORK_DIR` | `./work` | 本机 NVMe SSD 目录，承载 SQLite、`.qc-cache` 与轻量清单 |
+| `DELIVERY_DIR` | `<work>/deliveries` | 可独立指向 NAS 或大容量数据盘，避免交付 ZIP 占满本机 SSD |
+| `PREVIEW_DIR` | `<work>/previews` | 可独立指向大容量盘 |
+| `QC_JOBS` | `min(16, 核心数/2)` | 质检多进程数，最高可配 `64` |
+| `QC_CACHE_LIMIT_GB` | `1` | `.qc-cache` 容量上限（`0.25`–`128` GB），TB 级建议设为 `8`–`32` |
+| `MAX_SCAN_FILES` | `250000` | 单次服务端目录扫描 HDF5 文件上限，最高可配 `5000000` |
+| `NAS_FAST_INDEX` | `off` | 设为 `on` 时，服务端目录导入默认采用「快速元数据索引」（`metadata-index-v1`），秒级入库；单遍质检与交付转换时仍实时核验帧内容与 SHA-256 |
+| `NAS_FAST_CACHE` | `off` | 设为 `on` 时，`.qc-cache` 先按 `(path, size, mtimeNs, 规则与工具版本)` 命中，NAS 复检实现 0 字节重读 |
+| `AUTO_PREVIEW_AFTER_QC` | `on` | 设为 `off` 时，质检通过后不再自动排队全量四路预览转码，改为在 Episode 详情页按需生成 |
+| `SCAN_TIMEOUT_MS` | `1800000` | 目录扫描 / 清单无进度超时（毫秒，`0` 表示不限制） |
+| `QC_IDLE_TIMEOUT_MS` | `1800000` | 质检无进度心跳超时（毫秒；只要持续输出帧进度就不会中断长任务） |
+| `DIAGNOSTICS_TIMEOUT_MS` | `600000` | 批次诊断超时（毫秒）；逐帧 HDF5 默认稀疏抽帧（每 Episode 96 帧）以降低 SMB 打开开销 |
+
+高性能服务器挂载 NAS 推荐启动示例（PowerShell）：
+
+```powershell
+$env:DATA_WORK_DIR = 'D:\embodied-work'
+$env:DELIVERY_DIR = 'Z:\embodied-deliveries'
+$env:PREVIEW_DIR = 'D:\embodied-previews'
+$env:QC_JOBS = '16'
+$env:QC_CACHE_LIMIT_GB = '16'
+$env:MAX_SCAN_FILES = '2000000'
+$env:NAS_FAST_INDEX = 'on'
+$env:NAS_FAST_CACHE = 'on'
+$env:AUTO_PREVIEW_AFTER_QC = 'off'
+node .\serve.js
+```
+
+> 质检单个小帧 HDF5（≤ 32 MB）时，引擎会单次顺序读取文件字节到内存同时完成 SHA-256 与 `h5py` 解析，避免 SMB 上重复打开与 B-tree 随机寻道；超过 256 帧的序列会自动压缩 SQLite 内的 `timestamps` 原始数组，仅持久化统计摘要与边界样本；质检与批次诊断统一通过 `--output` 临时文件回传结果，不再受 32 MB `stdout` 缓冲限制。
+
 局域网优先使用有线网络；Wi-Fi 协商速率不等于实际吞吐，应先以真实数据包压测确认网络上限。交付 ZIP 支持 HTTP Range、`ETag` 和断点续传；下载前重新计算整包 SHA-256，并与转换登记值核对，不信任仅大小一致的旧产物。
 
 任务中心统一汇总上传会话和后台任务。上传任务支持暂停、继续和删除：暂停会阻止后续分片发送，继续从服务端偏移恢复，删除会清理未完成临时文件。页面刷新后浏览器不再持有本地文件句柄，此时需重新选择原文件才能继续。运行中的质检和转换任务不提供强制暂停或删除，以免留下不一致的半成品；排队任务可以安全暂停和删除。

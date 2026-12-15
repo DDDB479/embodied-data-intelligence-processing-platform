@@ -24,6 +24,25 @@ function normalizeRelative(value) {
   return String(value || '').replaceAll('\\', '/');
 }
 
+function isWithinRoot(candidate, rootDir, { allowEqual = false } = {}) {
+  let resolvedRoot = path.resolve(rootDir);
+  let resolvedCandidate = path.resolve(candidate);
+  if (process.platform === 'win32') {
+    resolvedRoot = resolvedRoot.toLowerCase();
+    resolvedCandidate = resolvedCandidate.toLowerCase();
+  }
+  if (resolvedCandidate === resolvedRoot) return allowEqual;
+  const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : resolvedRoot + path.sep;
+  return resolvedCandidate.startsWith(prefix);
+}
+
+function safeRootName(rootPath) {
+  const base = path.basename(rootPath);
+  if (base) return base;
+  const cleaned = String(rootPath || '').replace(/[\\/:]+/g, '_').replace(/^_+|_+$/g, '');
+  return cleaned || 'nas-root';
+}
+
 function sha256(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
 }
@@ -132,7 +151,7 @@ function scanUmiRoot(input) {
     schemaVersion: 1,
     profile: UMI_PROFILE,
     rootPath,
-    rootName: path.basename(rootPath),
+    rootName: safeRootName(rootPath),
     sessionCount: sessions.length,
     episodeCount: sessions.length,
     fileCount: sessions.reduce((sum, session) => sum + session.fileCount, 0),
@@ -174,12 +193,12 @@ function readUmiManifest(manifestPath) {
     const sourceRelativePath = normalizeRelative(item.sourceRelativePath || item.relativePath);
     if (!sourceRelativePath || sourceRelativePath.startsWith('/') || sourceRelativePath.split('/').includes('..')) throw new Error('UMI manifest contains an invalid path');
     const absolutePath = path.resolve(sourceRoot, ...sourceRelativePath.split('/'));
-    if (!absolutePath.startsWith(sourceRoot + path.sep) || !fs.existsSync(absolutePath)) throw new Error(`UMI source file is missing: ${sourceRelativePath}`);
+    if (!isWithinRoot(absolutePath, sourceRoot) || !fs.existsSync(absolutePath)) throw new Error(`UMI source file is missing: ${sourceRelativePath}`);
     const stat = fs.statSync(absolutePath);
     return { ...item, absolutePath, size: stat.size, mtimeMs: Math.trunc(stat.mtimeMs) };
   });
   const sessionDirectory = path.resolve(manifest.directory || path.dirname(members[0].absolutePath));
-  if (sessionDirectory !== sourceRoot && !sessionDirectory.startsWith(sourceRoot + path.sep)) throw new Error('UMI Session directory escapes source root');
+  if (!isWithinRoot(sessionDirectory, sourceRoot, { allowEqual: true })) throw new Error('UMI Session directory escapes source root');
   const actual = scanSessionFiles(sessionDirectory, { hashContent: false });
   const expectedNames = new Set(members.map(item => item.relativePath));
   const actualNames = new Set(actual.map(item => item.relativePath));

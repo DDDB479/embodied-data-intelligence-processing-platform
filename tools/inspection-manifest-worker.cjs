@@ -22,7 +22,8 @@ try {
         const changes = [...sequence.missingFiles.map(name => `缺失 ${name}`), ...sequence.extraFiles.map(name => `新增 ${name}`)];
         throw new Error(`HDF5 Episode ${asset.relativePath || asset.name} 文件集合或元数据已变化${changes.length ? `：${changes.slice(0, 10).join('、')}` : ''}`);
       }
-      if (sequence.members.some(member => !/^[a-f0-9]{64}$/.test(String(member.sha256 || '')))) throw new Error(`HDF5 Episode ${asset.relativePath || asset.name} 的旧清单缺少逐文件 SHA-256，请重新导入该批次`);
+      const isFastMetadataIndex = sequence.provenanceVersion === 'metadata-index-v1' || asset.serverFile?.provenanceVersion === 'metadata-index-v1';
+      if (!isFastMetadataIndex && sequence.members.some(member => !/^[a-f0-9]{64}$/.test(String(member.sha256 || '')))) throw new Error(`HDF5 Episode ${asset.relativePath || asset.name} 的旧清单缺少逐文件 SHA-256，请重新导入该批次`);
       fingerprints[asset.id] = sequence.currentFingerprint;
       frames.push({ id: asset.id, count: sequence.members.length });
       inspectionAssets.push({
@@ -31,7 +32,14 @@ try {
         bundleId: asset.bundleId,
         relativePath: asset.relativePath || asset.name,
         path: sequence.directory,
-        members: sequence.members.map(member => ({ path: member.absolutePath, relativePath: member.relativePath, sha256: member.sha256 || null })),
+        provenanceVersion: sequence.provenanceVersion,
+        members: sequence.members.map(member => ({
+          path: member.absolutePath,
+          relativePath: member.relativePath,
+          sha256: member.sha256 || null,
+          size: member.size,
+          mtimeMs: member.mtimeMs,
+        })),
         sourceFingerprint: sequence.currentFingerprint,
         expectedFingerprint: asset.serverFile?.sha256,
         sequenceProfile: sequence.profile,
