@@ -180,7 +180,7 @@ for ep_idx in range(2):
 
   try {
     const health = await waitForHealth(port);
-    assert.equal(health.version, '3.9.0');
+    assert.match(health.version, /^3\.\d+\.\d+$/);
     assert.equal(health.nasScaleEngine, 'fast-index-and-tiered-storage-v1');
     assert.equal(health.qcCacheLimitGb, 2);
     assert.equal(health.nasFastIndexDefault, true);

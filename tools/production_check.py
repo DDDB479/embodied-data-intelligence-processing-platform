@@ -12,9 +12,10 @@ from channel_semantics import align_quaternion_signs
 from custom_rules import evaluate_custom_rules
 from lerobot_schema_check import check_file
 from physics_qc import analyze_episode_physics, calibrate_cohort_servo_lag
+from robot_profiles import ROBOT_PROFILES, camera_keys, normalize_robot_name, resolve_robot_profile
 from visual_qc import compute_frame_visual_metrics, evaluate_visual_sequence
 
-CACHE_FORMAT = 'production-evidence-v4'
+CACHE_FORMAT = 'production-evidence-v5'
 HDF5_IN_MEMORY_MAX_BYTES = 32 * 1024 * 1024
 TIMESTAMPS_FULL_LIMIT = 256
 
@@ -22,12 +23,44 @@ TIMESTAMPS_FULL_LIMIT = 256
 def _compute_tool_fingerprint():
     digest = hashlib.sha256()
     tool_dir = Path(__file__).parent
-    for name in ('production_check.py', 'lerobot_schema_check.py', 'channel_semantics.py', 'physics_qc.py', 'visual_qc.py', 'custom_rules.py'):
+    for name in ('production_check.py', 'lerobot_schema_check.py', 'channel_semantics.py', 'physics_qc.py', 'visual_qc.py', 'custom_rules.py', 'robot_profiles.py'):
         target = tool_dir / name
         if target.is_file():
             digest.update(name.encode('utf-8'))
             digest.update(target.read_bytes())
     return digest.hexdigest()
+
+
+def sample_indexes(total, limit):
+    """Deterministically pick evenly spaced frame indices including endpoints."""
+    total = max(0, int(total))
+    limit = max(0, int(limit))
+    if limit <= 0 or total <= 0:
+        return []
+    if limit >= total:
+        return list(range(total))
+    if limit == 1:
+        return [0]
+    step = (total - 1) / (limit - 1)
+    picks = sorted({min(total - 1, max(0, int(round(i * step)))) for i in range(limit)})
+    return picks
+
+
+def resolve_visual_mode(options):
+    if not isinstance(options, dict):
+        return 'full'
+    raw = str(options.get('visualMode') or (options.get('hdf5') or {}).get('visualMode') or 'full').strip().lower()
+    return raw if raw in ('full', 'standard', 'fast', 'sync') else 'full'
+
+
+def image_sample_limit(total, visual_mode):
+    if visual_mode == 'sync':
+        return 0
+    if visual_mode == 'fast':
+        return min(total, 20)
+    if visual_mode == 'standard':
+        return min(total, max(20, min(100, math.ceil(total * 0.1))))
+    return total
 
 
 TOOL_FINGERPRINT = _compute_tool_fingerprint()
@@ -190,8 +223,14 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
     if missing:
         cameras = ', '.join(missing)
         issues.append(hdf5_issue('missing_images', f'{kind} 缺少相机：{cameras}', field=group_name, actual=sorted(available), expected=names))
+    visual_mode = resolve_visual_mode(options)
     maximum = max(1, int(options.get('maxImagesPerDataset', 200)))
-    decoded = failures = 0
+    if visual_mode == 'fast':
+        maximum = min(maximum, 20)
+    elif visual_mode == 'standard':
+        maximum = min(maximum, 100)
+    inspect_images = options.get('inspectImages', True) is not False and visual_mode != 'sync'
+    decoded = failures = skipped = 0
     dimensions = {}
     zero_ratios = []
     rgb_visual = {}
@@ -208,6 +247,9 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
             continue
         flat_buffer = dataset.ndim == 1 and dataset.dtype == np.uint8
         frames = 1 if flat_buffer or dataset.ndim == 0 else dataset.shape[0]
+        if not inspect_images:
+            skipped += min(frames, maximum)
+            continue
         for index in range(min(frames, maximum)):
             try:
                 value = dataset[()] if flat_buffer or dataset.ndim == 0 else dataset[index]
@@ -233,6 +275,7 @@ def check_hdf5_images(hdf, group_name, names, kind, options, issues, metrics):
                 issues.append(hdf5_issue('image_decode', f'{kind}/{name} 第 {index} 帧无法解码：{error}', field=f'{group_name}/{name}'))
     metrics[f'{kind}DecodedImages'] = decoded
     metrics[f'{kind}DecodeFailures'] = failures
+    metrics[f'{kind}SkippedImages'] = skipped
     metrics[f'{kind}Dimensions'] = dimensions
     if rgb_visual:
         metrics['_rgbVisual'] = rgb_visual
@@ -380,29 +423,39 @@ def aggregate_hdf5_members(members, reports, options, asset_id=None):
     metrics = {
         'sampleCount': 0, 'fileCount': len(members), 'nonFiniteValues': 0,
         'constantDatasets': [], 'optionalConstantDatasets': [],
-        'rgbDecodedImages': 0, 'rgbDecodeFailures': 0,
-        'depthDecodedImages': 0, 'depthDecodeFailures': 0,
+        'rgbDecodedImages': 0, 'rgbDecodeFailures': 0, 'rgbSkippedImages': 0,
+        'depthDecodedImages': 0, 'depthDecodeFailures': 0, 'depthSkippedImages': 0,
     }
     failed_files = []
     state_rows = []
     action_rows = []
     camera_visual_samples = {}
+    camera_dim_history = {}
+    decoded_member_count = 0
     for member_index, member in enumerate(members):
         report = reports[member_index]
         timestamps.extend(report.get('timestamps') or [])
-        metrics['sampleCount'] += int(report.get('metrics', {}).get('sampleCount', 0))
-        metrics['nonFiniteValues'] += int(report.get('metrics', {}).get('nonFiniteValues', 0))
-        for key in ('rgbDecodedImages', 'rgbDecodeFailures', 'depthDecodedImages', 'depthDecodeFailures'):
-            metrics[key] += int(report.get('metrics', {}).get(key, 0))
-        metrics['constantDatasets'] = sorted(set(metrics['constantDatasets'] + report.get('metrics', {}).get('constantDatasets', [])))
-        metrics['optionalConstantDatasets'] = sorted(set(metrics['optionalConstantDatasets'] + report.get('metrics', {}).get('optionalConstantDatasets', [])))
+        rep_metrics = report.get('metrics') or {}
+        metrics['sampleCount'] += int(rep_metrics.get('sampleCount', 0))
+        metrics['nonFiniteValues'] += int(rep_metrics.get('nonFiniteValues', 0))
+        for key in ('rgbDecodedImages', 'rgbDecodeFailures', 'rgbSkippedImages', 'depthDecodedImages', 'depthDecodeFailures', 'depthSkippedImages'):
+            metrics[key] += int(rep_metrics.get(key, 0))
+        if int(rep_metrics.get('rgbDecodedImages', 0)) > 0 or int(rep_metrics.get('depthDecodedImages', 0)) > 0:
+            decoded_member_count += 1
+        for kind_key in ('rgbDimensions', 'depthDimensions'):
+            dims = rep_metrics.get(kind_key) or {}
+            for cam_name, size_pair in dims.items():
+                if isinstance(size_pair, (list, tuple)) and len(size_pair) == 2:
+                    camera_dim_history.setdefault(f'{kind_key}:{cam_name}', set()).add(tuple(size_pair))
+        metrics['constantDatasets'] = sorted(set(metrics['constantDatasets'] + rep_metrics.get('constantDatasets', [])))
+        metrics['optionalConstantDatasets'] = sorted(set(metrics['optionalConstantDatasets'] + rep_metrics.get('optionalConstantDatasets', [])))
         datasets.update(report.get('datasets') or {})
         limitations.extend(report.get('limitations') or [])
         frame_vecs = report.get('_frameVectors')
         if isinstance(frame_vecs, dict) and frame_vecs.get('state') and frame_vecs.get('action'):
             state_rows.append(frame_vecs['state'])
             action_rows.append(frame_vecs['action'])
-        rgb_vis = (report.get('metrics') or {}).get('_rgbVisual') or {}
+        rgb_vis = rep_metrics.get('_rgbVisual') or {}
         for cam_name, cam_metrics in rgb_vis.items():
             camera_visual_samples.setdefault(cam_name, []).append((member_index, cam_metrics))
         if report.get('status') in ('invalid', 'not_supported', 'warning'):
@@ -410,10 +463,16 @@ def aggregate_hdf5_members(members, reports, options, asset_id=None):
         for issue in report.get('issues') or []:
             issues.append({**issue, 'file': member.get('relativePath')})
 
+    for cam_key, seen_sizes in sorted(camera_dim_history.items()):
+        if len(seen_sizes) > 1:
+            issues.append(hdf5_issue('camera_resolution_drift', f'{cam_key} 跨帧分辨率发生变化：{sorted(seen_sizes)}', '中', field=cam_key, actual=[list(s) for s in sorted(seen_sizes)], expected='单 Episode 内分辨率恒定'))
+
     unique_issues = []
     seen = set()
     for issue in issues:
-        key = (issue.get('code'), issue.get('field'), issue.get('message'))
+        raw_field = issue.get('field')
+        field_key = tuple(raw_field) if isinstance(raw_field, list) else str(raw_field)
+        key = (issue.get('code'), field_key, issue.get('message'))
         if key in seen:
             continue
         seen.add(key)
@@ -446,10 +505,33 @@ def aggregate_hdf5_members(members, reports, options, asset_id=None):
             'maxGapMs': max([item['delta'] for item in gaps], default=0), 'gaps': gaps[:100],
         }
     recognized = [report for report in reports if report.get('status') != 'not_supported']
+    requested_robot = None
+    if isinstance(options, dict):
+        requested_robot = (options.get('physics') or {}).get('robotProfile') if isinstance(options.get('physics'), dict) else options.get('robotProfile')
+        if requested_robot == 'auto':
+            requested_robot = None
+    joint_dim = len(state_rows[0]) if state_rows else None
+    resolved_profile = resolve_robot_profile(requested_robot, joint_dim)
+    robot_profile_summary = None
+    profile_joint_names = None
+    if resolved_profile:
+        expected_joints = len(resolved_profile['jointNames'])
+        robot_profile_summary = {
+            'name': resolved_profile['name'],
+            'label': resolved_profile['label'],
+            'expectedJointCount': expected_joints,
+            'actualJointCount': joint_dim,
+            'jointNames': resolved_profile['jointNames'],
+            'cameraRoles': resolved_profile.get('cameraRoles') or {},
+        }
+        if joint_dim == expected_joints:
+            profile_joint_names = list(resolved_profile['jointNames'])
+        if requested_robot and joint_dim is not None and joint_dim != expected_joints:
+            unique_issues.insert(0, hdf5_issue('robot_profile_joint_mismatch', f'机器人配置 {resolved_profile["label"]} 期望 {expected_joints} 维关节，实际为 {joint_dim} 维', '高', field='puppet/joint_position', actual=joint_dim, expected=expected_joints))
     physics = None
     if state_rows and len(state_rows) == len(action_rows) and len({len(row) for row in state_rows + action_rows}) == 1:
         physics_opts = options.get('physics', options) if isinstance(options, dict) else {}
-        physics = analyze_episode_physics(state_rows, action_rows, sequence.get('observedFps') or 30.0, options=physics_opts)
+        physics = analyze_episode_physics(state_rows, action_rows, sequence.get('observedFps') or 30.0, feature_names=profile_joint_names, options=physics_opts)
         for p_issue in physics.get('issues') or []:
             if p_issue.get('severity') == '高':
                 unique_issues.insert(0, p_issue)
@@ -493,6 +575,7 @@ def aggregate_hdf5_members(members, reports, options, asset_id=None):
             frame_count=len(members),
             fps=sequence.get('observedFps') or 30.0,
             cameras=sorted(camera_visual_samples.keys()),
+            feature_names=profile_joint_names,
             state=state_rows if state_rows else None,
             action=action_rows if (action_rows and len(action_rows) == len(state_rows)) else None,
         )
@@ -506,12 +589,15 @@ def aggregate_hdf5_members(members, reports, options, asset_id=None):
         status = 'verified'
     timestamps_compacted = len(timestamps) > TIMESTAMPS_FULL_LIMIT
     stored_timestamps = (timestamps[:16] + timestamps[-16:]) if timestamps_compacted else timestamps
+    visual_mode = resolve_visual_mode(options)
     return {
         'status': status, 'profile': 'matching_cable_frames_v1',
         'issues': unique_issues, 'limitations': sorted(set(limitations)), 'metrics': metrics,
         'datasets': datasets, 'timestamps': stored_timestamps,
         **({'timestampsCompacted': True, 'timestampsCount': len(timestamps)} if timestamps_compacted else {}),
         'sequence': sequence,
+        'imageSampling': {'mode': visual_mode, 'selectedFiles': decoded_member_count, 'totalFiles': len(members)},
+        'robotProfileSummary': robot_profile_summary,
         'physics': physics, 'visual': visual, 'customRules': custom_res,
         'failedFiles': failed_files[:100], 'failedFileCount': len(failed_files),
     }
@@ -883,10 +969,20 @@ def inspect(manifest, jobs=None, cache_dir=None):
             group['tasks'].append(add_task({'kind': 'umi', 'assetId': asset['id'], 'asset': asset, 'options': options, 'cacheDir': cache_dir}))
         elif asset.get('role') == 'trajectory' and asset.get('members'):
             group['kind'] = 'sequence'
+            visual_mode = resolve_visual_mode(options)
+            total_members = len(asset['members'])
+            image_indexes = set(sample_indexes(total_members, image_sample_limit(total_members, visual_mode)))
+            base_hdf5_opts = options.get('hdf5') if isinstance(options.get('hdf5'), dict) else {}
             for member_index, member in enumerate(asset['members']):
+                member_inspect_images = member_index in image_indexes
+                member_options = {
+                    **options,
+                    'visualMode': visual_mode,
+                    'hdf5': {**base_hdf5_opts, 'visualMode': visual_mode, 'inspectImages': member_inspect_images},
+                }
                 group['tasks'].append(add_task({'kind': 'member', 'assetId': asset['id'], 'memberIndex': member_index,
                                                 'path': member['path'], 'relativePath': member.get('relativePath') or asset.get('relativePath'),
-                                                'expectedSha256': member.get('sha256'), 'options': options, 'cacheDir': cache_dir}))
+                                                'expectedSha256': member.get('sha256'), 'options': member_options, 'cacheDir': cache_dir}))
         else:
             group['tasks'].append(add_task({'kind': 'single', 'assetId': asset['id'], 'path': asset['path'], 'relativePath': asset['relativePath'],
                                             'role': asset.get('role'), 'expectedSha256': asset.get('sha256'),
@@ -917,7 +1013,7 @@ def inspect(manifest, jobs=None, cache_dir=None):
         if error:
             result['error'] = error
         elif group['kind'] == 'sequence':
-            seq_options = {**(options.get('hdf5') if isinstance(options.get('hdf5'), dict) else options), 'physics': options.get('physics', options), 'visual': options.get('visual', options), 'customRules': options.get('customRules')}
+            seq_options = {**(options.get('hdf5') if isinstance(options.get('hdf5'), dict) else options), 'visualMode': resolve_visual_mode(options), 'physics': options.get('physics', options), 'visual': options.get('visual', options), 'customRules': options.get('customRules')}
             result['hdf5'] = aggregate_hdf5_members(asset['members'], [entry['report'] for entry in entries], seq_options, asset.get('id'))
             result['structure'] = _structure_from_hdf5(result['hdf5'])
         else:

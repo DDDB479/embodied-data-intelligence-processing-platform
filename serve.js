@@ -11,6 +11,8 @@ const { Transform } = require("stream");
 const { pipeline } = require("stream/promises");
 const hdf5Sequence = require(path.join(__dirname, "tools", "hdf5-sequence.cjs"));
 const umiData = require(path.join(__dirname, 'tools', 'umi-data.cjs'));
+const platformModules = require(path.join(__dirname, 'tools', 'platform-modules.cjs'));
+const phase23Ops = require(path.join(__dirname, 'tools', 'phase23-ops.cjs'));
 const { parseJsonOutput } = require(path.join(__dirname, 'tools', 'command-output.cjs'));
 
 const fsp = require('node:fs/promises');
@@ -341,7 +343,7 @@ const ENGINE_OPERATORS = [
 ];
 const DEEP_FORMATS = ["HDF5", "H5", "HDF5_SEQUENCE", "MCAP", "PARQUET", "ZIP", "LEROBOT"];
 const VIDEO_FORMATS = ["MP4", "MOV", "WEBM", "AVI"];
-const SERVICE_VERSION = "3.9.0";
+const SERVICE_VERSION = "3.11.0";
 const OFFICIAL_LEROBOT_VERSION = "0.4.4";
 const TRAINING_DELIVERY_FORMAT = "LeRobot v3.0";
 const loginFailures = new Map();
@@ -350,6 +352,7 @@ const LEROBOT_SCHEMA_SCRIPT = path.join(root, "tools", "lerobot_schema_check.py"
 const OFFICIAL_LEROBOT_SCRIPT = path.join(root, "tools", "official_lerobot.py");
 const EPISODE_SIGNALS_SCRIPT = path.join(root, "tools", "episode_signals.py");
 const DATASET_DIAGNOSTICS_SCRIPT = path.join(root, "tools", "dataset_diagnostics.py");
+const AUTO_SEGMENT_SCRIPT = path.join(root, "tools", "auto_segment.py");
 const SIGNAL_REMEDIES_SCRIPT = path.join(root, "tools", "signal_remedies.py");
 const EMBODIED_SOURCE_CANDIDATES = [
   process.env.EMBODIED_SOURCE_DIR,
@@ -794,7 +797,7 @@ function defaultRules() {
 function defaultSettings() {
   return { thresholds: { "快速质检": 85, "标准质检": 90, "全量质检": 93, "仅同步检测": 90 }, video: { minWidth: 640, minHeight: 480, blackMeanMax: 8, blackRatioMax: 0.95, freezeDifferenceMax: 0.15, freezeRatioMax: 0.98, durationToleranceSeconds: 0.1 }, hdf5: { gapAbsoluteMs: 100, gapFactor: 2.5, cadenceToleranceMs: 10, maxImagesPerDataset: 200, depthZeroRatioMax: 0.8 }, umi: { minCameraFps: 35, maxCameraFps: 45, minViveHz: 80, maxViveHz: 150, maxViveGapMs: 70, minClampHz: 50, maxClampHz: 70, maxClampGapMs: 50, maxStartOffsetMs: 100, maxEndOffsetMs: 100, minQuaternionNorm: 0.98, maxQuaternionNorm: 1.02, minClampValue: 0, maxClampValue: 100 }, physics: { profile: "balanced", robotProfile: "auto", staticMinFrames: 8, staticEpsilon: 1e-6, spikeMinAbs: 2.5, spikeRatio: 15.0, maxStepDelta: 0 }, visual: { profile: "balanced", maxVisualSamples: 60 }, customRules: { enabled: false, minDurationS: null, maxDurationS: null, minFrames: null, maxFrames: null, requiredCameras: [], channelBounds: [] }, nas: { defaultIndexMode: NAS_FAST_INDEX_DEFAULT ? "fast" : "strict", fastCache: NAS_FAST_CACHE_DEFAULT, autoPreviewAfterQc: AUTO_PREVIEW_AFTER_QC_DEFAULT, maxScanFiles: MAX_SCAN_FILES_DEFAULT, diagnosticsMaxFramesPerEpisode: 96 }, issueWeights: { high: 35, medium: 8 } };
 }
-function defaultState() { return { assets: [], tasks: [], qcBatches: [], runs: [], audit: [], episodeTags: {}, issues: [], issueHistorySummary: { archivedCount: 0, lastCompactedAt: null }, annotations: [], annotationStandards: {}, annotationImports: [], exceptionReviews: [], exports: [], datasets: [], trainingJobs: [], feedbackSamples: [], nodes: [], members: [], bundles: [], notificationsReadAt: null, rules: defaultRules(), settings: defaultSettings() }; }
+function defaultState() { return { assets: [], tasks: [], qcBatches: [], runs: [], audit: [], episodeTags: {}, issues: [], issueHistorySummary: { archivedCount: 0, lastCompactedAt: null }, annotations: [], annotationStandards: {}, annotationImports: [], exceptionReviews: [], exports: [], datasets: [], trainingJobs: [], feedbackSamples: [], nodes: [], members: [], bundles: [], conversionProfiles: phase23Ops.defaultConversionProfiles(), robotRoutes: [], moduleStates: platformModules.defaultModuleStates(), notificationsReadAt: null, rules: defaultRules(), settings: defaultSettings() }; }
 function compactStateCollections(state) {
   let changed = false;
   const issues = Array.isArray(state.issues) ? state.issues : [], closed = issues.filter(item => item.status === "已关闭"), open = issues.filter(item => item.status !== "已关闭"), keepClosed = 1000;
@@ -859,6 +862,9 @@ function readState() {
     state.members = Array.isArray(state.members) ? state.members : [];
     state.issues = Array.isArray(state.issues) ? state.issues : [];
     state.exceptionReviews = Array.isArray(state.exceptionReviews) ? state.exceptionReviews : [];
+    state.conversionProfiles = Array.isArray(state.conversionProfiles) && state.conversionProfiles.length ? state.conversionProfiles : phase23Ops.defaultConversionProfiles();
+    state.robotRoutes = Array.isArray(state.robotRoutes) ? state.robotRoutes : [];
+    state.moduleStates = { ...platformModules.defaultModuleStates(), ...(state.moduleStates && typeof state.moduleStates === 'object' ? state.moduleStates : {}) };
     const legacyAnnotations = state.annotations.filter(item => !isCurrentAnnotation(state, item));
     state.legacyAnnotations = [...(Array.isArray(state.legacyAnnotations) ? state.legacyAnnotations : []), ...legacyAnnotations];
     state.annotations = state.annotations.filter(item => isCurrentAnnotation(state, item)).map(item => ({ ...item, groupKey: annotationGroupKeyForAnnotation(state, item) }));
@@ -951,7 +957,50 @@ function productionInspectionContext(state, selected) {
   return state.assets.filter(asset => asset.serverFile && bundleIds.has(asset.bundleId));
 }
 
-async function inspectProductionAssets(state, ids, progress = () => {}) {
+function visualModeForTemplate(template) {
+  const name = String(template || '').trim();
+  if (name === '快速质检') return 'fast';
+  if (name === '标准质检') return 'standard';
+  if (name === '仅同步检测') return 'sync';
+  if (name === '全量质检') return 'full';
+  return 'full';
+}
+
+const VALID_QUALITY_TIERS = new Set(['S', 'A', 'fail']);
+const VALID_SEGMENT_LABELS = new Set(['success', 'fail', 'intermediate', 'tail', 'discard']);
+
+function normalizeQualityTier(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const text = String(value).trim();
+  if (text.toUpperCase() === 'S') return 'S';
+  if (text.toUpperCase() === 'A') return 'A';
+  if (['fail', 'failed', 'reject', '不通过'].includes(text.toLowerCase())) return 'fail';
+  throw Object.assign(new Error('质检评级只能是 S（精选）、A（普通通过）、fail（不通过）或清空'), { status: 400 });
+}
+
+function normalizeTemporalSegments(input) {
+  if (!Array.isArray(input)) throw Object.assign(new Error('时间轴片段必须是数组'), { status: 400 });
+  if (input.length > 200) throw Object.assign(new Error('单个 Episode 最多保存 200 个时间轴片段'), { status: 400 });
+  const normalized = input.map((raw, index) => {
+    if (!raw || typeof raw !== 'object') throw Object.assign(new Error(`第 ${index + 1} 个片段格式无效`), { status: 400 });
+    const startFrame = Math.floor(Number(raw.startFrame));
+    const endFrame = Math.floor(Number(raw.endFrame));
+    if (!Number.isFinite(startFrame) || !Number.isFinite(endFrame) || startFrame < 0 || endFrame < startFrame) {
+      throw Object.assign(new Error(`第 ${index + 1} 个片段起止帧无效（startFrame=${raw.startFrame}, endFrame=${raw.endFrame}）`), { status: 400 });
+    }
+    const label = String(raw.label || 'success').trim().toLowerCase();
+    if (!VALID_SEGMENT_LABELS.has(label)) {
+      throw Object.assign(new Error(`片段标签无效：${label}（支持 success / fail / intermediate / tail / discard）`), { status: 400 });
+    }
+    const note = String(raw.note || raw.skill || '').trim().slice(0, 300);
+    const id = String(raw.id || `SEG-${index + 1}-${crypto.randomBytes(3).toString('hex')}`).trim().slice(0, 64);
+    return { id, startFrame, endFrame, label, note };
+  });
+  normalized.sort((a, b) => a.startFrame - b.startFrame || a.endFrame - b.endFrame);
+  return normalized;
+}
+
+async function inspectProductionAssets(state, ids, progress = () => {}, template = null) {
   const selected = state.assets.filter(asset => ids.includes(asset.id) && asset.serverFile);
   if (!selected.length) return;
   const context = productionInspectionContext(state, selected);
@@ -965,7 +1014,8 @@ async function inspectProductionAssets(state, ids, progress = () => {}) {
     const estimatedFrames = selected.reduce((sum, asset) => sum + (isHdf5SequenceAsset(asset) || isUmiSessionAsset(asset) ? Number(asset.frameCount || asset.serverFile?.fileCount || 0) : 1), 0);
     progress({ completed: 0, total: estimatedFrames, message: `正在读取 ${context.length} 个 Episode 的源文件清单` });
     const nasSettings = { ...defaultSettings().nas, ...(state.settings.nas || {}) };
-    const prepared = await prepareInspectionManifest(inspectionContext, uploadDir, manifest, { ...state.settings.video, hdf5: state.settings.hdf5 || {}, umi: state.settings.umi || {}, physics: state.settings.physics || {}, visual: state.settings.visual || {}, customRules: state.settings.customRules || {}, nas: nasSettings }, item => {
+    const visualMode = visualModeForTemplate(template);
+    const prepared = await prepareInspectionManifest(inspectionContext, uploadDir, manifest, { ...state.settings.video, visualMode, hdf5: { ...(state.settings.hdf5 || {}), visualMode }, umi: state.settings.umi || {}, physics: state.settings.physics || {}, visual: state.settings.visual || {}, customRules: state.settings.customRules || {}, nas: nasSettings }, item => {
       progress({ completed: 0, total: estimatedFrames, message: `正在读取源文件清单 ${Number(item.completedAssets || 0)}/${Number(item.totalAssets || 0)} 个 Episode${item.assetName ? ` · ${item.assetName}` : ''}` });
     });
     const frameById = new Map(prepared.frames.map(item => [item.id, Number(item.count || 1)])), selectedFrames = selected.reduce((sum, asset) => sum + Number(frameById.get(asset.id) || 1), 0);
@@ -1065,8 +1115,18 @@ function permissionFor(req, pathname) {
     [/^\/api\/assets\/batch$/, ['资产上传', '资产管理']],
     [/^\/api\/bundles(?:\/status)?$/, ["资产管理"]],
     [/^\/api\/bundles\/[^/]+\/recipe$/, ["问题处置", "资产管理", "数据集发布"]],
+    [/^\/api\/bundles\/[^/]+\/preflight$/, ["资产查看", "运行质检", "数据集发布", "资产管理"]],
+    [/^\/api\/bundles\/[^/]+\/assign$/, ["标注审核", "资产管理", "平台设置"]],
+    [/^\/api\/bundles\/[^/]+\/auto-segment$/, ["标注编辑", "标注审核", "运行质检", "资产管理"]],
     [/^\/api\/episodes\/preview$/, ['资产查看', '运行质检', '资产管理']],
+    [/^\/api\/episodes\/qc-tier-batch$/, ['运行质检', '问题处置', '标注审核', '资产管理']],
+    [/^\/api\/episodes\/[^/]+\/qc-tier$/, ['运行质检', '问题处置', '标注审核', '资产管理']],
+    [/^\/api\/episodes\/[^/]+\/segments$/, ['标注编辑', '标注审核', '运行质检', '问题处置', '资产管理']],
+    [/^\/api\/episodes\/[^/]+\/auto-segment$/, ['标注编辑', '标注审核', '运行质检', '资产管理']],
     [/^\/api\/episodes\/[^/]+\/remedy-preview$/, ['资产查看', '运行质检', '问题处置', '资产管理']],
+    [/^\/api\/conversion-profiles$/, ['数据集发布', '资产管理', '平台设置']],
+    [/^\/api\/robots\/routes/, ['节点管理', '资产管理', '平台设置']],
+    [/^\/api\/modules\/toggle$/, ['平台设置']],
     [/^\/api\/episodes\/[^/]+\/preview$/, ['资产管理']],
     [/^\/api\/imports\/(?:rollback|analyze|server-directory)$/, ["资产上传", "资产管理"]],
     [/^\/api\/assets\/lerobot-deep-check$/, ["运行质检", "资产管理"]], [/^\/api\/assets\/bulk-delete$/, ["删除数据"]], [/^\/api\/assets\/[^/]+$/, ["删除数据"]], [/^\/api\/assets$/, ["资产上传", "资产管理"]], [/^\/api\/tasks(?:\/status|\/[^/]+)?$/, ["采集任务"]],
@@ -2222,6 +2282,53 @@ async function previewEpisodeRemedy(state, asset, recipeEntry) {
     return result;
   } finally {
     try { fs.unlinkSync(manifestPath); } catch {}
+  }
+}
+
+async function runAutoSegmentation(state, assets, options = {}) {
+  const python = findLerobotPython();
+  if (!python) throw Object.assign(new Error('未找到可用于 CPU 自动预标的 Python 环境'), { status: 503 });
+  const episodes = [];
+  for (const asset of assets) {
+    if (!asset?.serverFile?.storedName) continue;
+    const ext = path.extname(asset.relativePath || asset.name || '').toLowerCase();
+    if (isHdf5SequenceAsset(asset)) {
+      const seq = hdf5Sequence.readSequenceManifest(path.join(uploadDir, asset.serverFile.storedName));
+      episodes.push({ assetId: asset.id, kind: 'hdf5_sequence', members: (seq.members || []).map(item => ({ path: item.absolutePath, relativePath: item.relativePath })) });
+    } else if (isUmiSessionAsset(asset)) {
+      const umi = umiData.readUmiManifest(path.join(uploadDir, asset.serverFile.storedName));
+      episodes.push({ assetId: asset.id, kind: 'umi', required: umi.required || {} });
+    } else if (ext === '.parquet') {
+      const infoAsset = state.assets.find(item => !item.isDemo && item.bundleId === asset.bundleId && item.bundleRole === 'meta' && path.basename(item.relativePath || item.name || '').toLowerCase() === 'info.json');
+      let fps = null, featureNames = null;
+      if (infoAsset?.serverFile?.storedName) {
+        try {
+          const infoMeta = JSON.parse(fs.readFileSync(path.join(uploadDir, infoAsset.serverFile.storedName), 'utf8'));
+          fps = Number(infoMeta?.fps || 0) || null;
+          const rawNames = infoMeta?.features?.['observation.state']?.names || infoMeta?.features?.action?.names;
+          featureNames = Array.isArray(rawNames) ? rawNames.map(String) : null;
+        } catch {}
+      }
+      episodes.push({ assetId: asset.id, kind: 'parquet', path: path.join(uploadDir, asset.serverFile.storedName), fps, featureNames });
+    }
+  }
+  if (!episodes.length) throw Object.assign(new Error('所选范围没有可运行 CPU 自动切分预标的轨迹数据'), { status: 422 });
+  const token = crypto.randomUUID();
+  const manifestPath = path.join(workDir, `.autoseg-${token}.json`);
+  const outputPath = path.join(workDir, `.autoseg-out-${token}.json`);
+  try {
+    fs.writeFileSync(manifestPath, JSON.stringify({
+      minSegmentFrames: Math.max(2, Math.min(500, Number(options.minSegmentFrames || 8))),
+      idleRatioThreshold: Math.max(0.01, Math.min(0.5, Number(options.idleRatioThreshold || 0.08))),
+      episodes,
+    }));
+    await execFileAsync(python, ['-X', 'utf8', AUTO_SEGMENT_SCRIPT, '--manifest', manifestPath, '--output', outputPath], { timeout: DIAGNOSTICS_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, windowsHide: true });
+    const parsed = JSON.parse(fs.readFileSync(outputPath, 'utf8'));
+    if (parsed.ok !== true) throw Object.assign(new Error(parsed.error || 'CPU 自动切分预标失败'), { status: 422 });
+    return parsed;
+  } finally {
+    try { fs.unlinkSync(manifestPath); } catch {}
+    try { fs.unlinkSync(outputPath); } catch {}
   }
 }
 
@@ -3403,6 +3510,55 @@ async function handleApi(req, res, pathname, url) {
     }
     return true;
   }
+  if (req.method === "GET" && pathname === "/api/conversion-profiles") {
+    sendJson(res, 200, { ok: true, profiles: state.conversionProfiles || phase23Ops.defaultConversionProfiles() });
+    return true;
+  }
+  if (req.method === "GET" && pathname === "/api/robots/routes") {
+    const routes = (state.robotRoutes || []).map(({ tokenHash, ...rest }) => rest);
+    sendJson(res, 200, { ok: true, routes });
+    return true;
+  }
+  if (req.method === "GET" && pathname === "/api/collaboration/todos") {
+    sendJson(res, 200, { ok: true, user: currentUser.name, todos: phase23Ops.listMyTodos(state, currentUser, isLogicalEpisodeAsset) });
+    return true;
+  }
+  if (req.method === "GET" && pathname === "/api/analytics/workload") {
+    const range = String(url.searchParams.get('range') || 'all').trim();
+    sendJson(res, 200, phase23Ops.computeWorkloadAnalytics(state, range, isLogicalEpisodeAsset));
+    return true;
+  }
+  if (req.method === "GET" && pathname === "/api/operations/ledger") {
+    sendJson(res, 200, phase23Ops.computeOperationsLedger({ state, jobs: taskQueue.list(), workDir, deliveryDir, previewDir, isTrajectoryFn: isLogicalEpisodeAsset }));
+    return true;
+  }
+  if (req.method === "GET" && pathname === "/api/modules") {
+    sendJson(res, 200, { ok: true, ...platformModules.listModules(state.moduleStates) });
+    return true;
+  }
+  const episodeSegmentsGetRoute = /^\/api\/episodes\/([^/]+)\/segments$/.exec(pathname);
+  if (req.method === "GET" && episodeSegmentsGetRoute) {
+    const asset = state.assets.find(item => item.id === decodeURIComponent(episodeSegmentsGetRoute[1]));
+    if (!asset || !typeAllowed(currentUser, asset.type)) { sendError(res, 404, "Episode 不存在或无权访问"); return true; }
+    sendJson(res, 200, {
+      ok: true,
+      assetId: asset.id,
+      qualityTier: asset.qualityTier || null,
+      qualityTierNote: asset.qualityTierNote || "",
+      qualityTierBy: asset.qualityTierBy || null,
+      qualityTierAt: asset.qualityTierAt || null,
+      segments: Array.isArray(asset.temporalSegments) ? asset.temporalSegments : [],
+    });
+    return true;
+  }
+  const jobEventsGetRoute = /^\/api\/jobs\/([^/]+)\/events$/.exec(pathname);
+  if (req.method === "GET" && jobEventsGetRoute) {
+    const taskId = decodeURIComponent(jobEventsGetRoute[1]);
+    const job = taskQueue.list().find(item => item.id === taskId && (item.userId === currentUser.id || hasPermission(currentUser, ['平台设置'])));
+    if (!job) { sendError(res, 404, "后台任务不存在或无权查看"); return true; }
+    sendJson(res, 200, { ok: true, jobId: taskId, events: getStore().jobEvents(taskId, Number(url.searchParams.get('limit') || 100)) });
+    return true;
+  }
   const bundleRecipeGetRoute = /^\/api\/bundles\/([^/]+)\/recipe$/.exec(pathname);
   if (req.method === "GET" && bundleRecipeGetRoute) {
     const bundleId = decodeURIComponent(bundleRecipeGetRoute[1]);
@@ -3537,6 +3693,203 @@ async function handleApi(req, res, pathname, url) {
       } catch (error) {
         sendError(res, error.status || 422, error.message);
       }
+      return true;
+    }
+    if (pathname === "/api/episodes/qc-tier-batch") {
+      const assetIds = [...new Set((Array.isArray(body.assetIds) ? body.assetIds : []).map(id => String(id || "").trim()).filter(Boolean))];
+      if (!assetIds.length || assetIds.length > 500) { sendError(res, 400, "批量定级需要 1 到 500 个 Episode"); return true; }
+      const tier = normalizeQualityTier(body.tier ?? body.qualityTier);
+      const note = String(body.note || "").trim().slice(0, 500);
+      const now = new Date().toISOString();
+      const updated = [];
+      for (const id of assetIds) {
+        const asset = state.assets.find(item => item.id === id && !item.isDemo);
+        if (!asset) { sendError(res, 404, `Episode 不存在：${id}`); return true; }
+        assertTypeAllowed(currentUser, asset.type);
+        asset.qualityTier = tier;
+        asset.qualityTierNote = note;
+        asset.qualityTierBy = tier ? currentUser.name : null;
+        asset.qualityTierAt = tier ? now : null;
+        asset.updatedAt = now;
+        updated.push({ id: asset.id, qualityTier: asset.qualityTier, qualityTierNote: asset.qualityTierNote, qualityTierBy: asset.qualityTierBy, qualityTierAt: asset.qualityTierAt });
+      }
+      audit(state, "批量设置 Episode 质检分级", `批量(${updated.length})`, `评级 ${tier || '清除'}${note ? ` · ${note}` : ''}`, currentUser.name);
+      writeState(state);
+      sendJson(res, 200, { ok: true, count: updated.length, tier, updated });
+      return true;
+    }
+    const episodeTierRoute = /^\/api\/episodes\/([^/]+)\/qc-tier$/.exec(pathname);
+    if (episodeTierRoute) {
+      const asset = state.assets.find(item => item.id === decodeURIComponent(episodeTierRoute[1]) && !item.isDemo);
+      if (!asset || !typeAllowed(currentUser, asset.type)) { sendError(res, 404, "Episode 不存在或无权访问"); return true; }
+      const tier = normalizeQualityTier(body.tier ?? body.qualityTier);
+      const note = String(body.note || "").trim().slice(0, 500);
+      const now = new Date().toISOString();
+      asset.qualityTier = tier;
+      asset.qualityTierNote = note;
+      asset.qualityTierBy = tier ? currentUser.name : null;
+      asset.qualityTierAt = tier ? now : null;
+      asset.updatedAt = now;
+      audit(state, "设置 Episode 质检分级", asset.id, `${asset.name} · 评级 ${tier || '清除'}${note ? ` · ${note}` : ''}`, currentUser.name);
+      writeState(state);
+      sendJson(res, 200, { ok: true, assetId: asset.id, qualityTier: asset.qualityTier, qualityTierNote: asset.qualityTierNote, qualityTierBy: asset.qualityTierBy, qualityTierAt: asset.qualityTierAt });
+      return true;
+    }
+    const episodeSegmentsRoute = /^\/api\/episodes\/([^/]+)\/segments$/.exec(pathname);
+    if (episodeSegmentsRoute) {
+      const asset = state.assets.find(item => item.id === decodeURIComponent(episodeSegmentsRoute[1]) && !item.isDemo);
+      if (!asset || !typeAllowed(currentUser, asset.type)) { sendError(res, 404, "Episode 不存在或无权访问"); return true; }
+      const segments = normalizeTemporalSegments(body.segments);
+      const now = new Date().toISOString();
+      asset.temporalSegments = segments;
+      asset.temporalSegmentsSource = 'human';
+      asset.temporalSegmentsUpdatedBy = currentUser.name;
+      asset.temporalSegmentsUpdatedAt = now;
+      asset.updatedAt = now;
+      audit(state, "保存 Episode 时间轴分段", asset.id, `${asset.name} · ${segments.length} 个分段`, currentUser.name);
+      writeState(state);
+      sendJson(res, 200, { ok: true, assetId: asset.id, segments, updatedAt: now, updatedBy: currentUser.name });
+      return true;
+    }
+    const episodeAutoSegmentRoute = /^\/api\/episodes\/([^/]+)\/auto-segment$/.exec(pathname);
+    if (episodeAutoSegmentRoute) {
+      if (state.moduleStates?.['ops.auto-segment'] === false) { sendError(res, 409, "CPU 自动切分预标扩展模块已停用"); return true; }
+      const asset = state.assets.find(item => item.id === decodeURIComponent(episodeAutoSegmentRoute[1]) && !item.isDemo);
+      if (!asset || !typeAllowed(currentUser, asset.type)) { sendError(res, 404, "Episode 不存在或无权访问"); return true; }
+      const dryRun = body.dryRun !== false;
+      const overwrite = body.overwrite === true;
+      const runRes = await runAutoSegmentation(state, [asset], body);
+      const item = (runRes.results || [])[0];
+      if (!item) { sendError(res, 422, (runRes.errors || [])[0]?.error || "自动预标未生成有效分段"); return true; }
+      let applied = false;
+      const hasHumanSegs = Array.isArray(asset.temporalSegments) && asset.temporalSegments.length > 0 && asset.temporalSegmentsSource === 'human';
+      if (!dryRun && (!hasHumanSegs || overwrite)) {
+        const now = new Date().toISOString();
+        asset.temporalSegments = normalizeTemporalSegments(item.segments);
+        asset.temporalSegmentsSource = 'cpu-kinematic-v1';
+        asset.temporalSegmentsUpdatedBy = `${currentUser.name} (CPU预标)`;
+        asset.temporalSegmentsUpdatedAt = now;
+        asset.updatedAt = now;
+        applied = true;
+        audit(state, "应用 CPU 自动切分预标", asset.id, `${asset.name} · ${asset.temporalSegments.length} 段`, currentUser.name);
+        writeState(state);
+      }
+      sendJson(res, 200, { ok: true, dryRun, applied, skippedHumanConfirmed: !dryRun && !applied && hasHumanSegs, ...item });
+      return true;
+    }
+    const bundleAutoSegmentRoute = /^\/api\/bundles\/([^/]+)\/auto-segment$/.exec(pathname);
+    if (bundleAutoSegmentRoute) {
+      if (state.moduleStates?.['ops.auto-segment'] === false) { sendError(res, 409, "CPU 自动切分预标扩展模块已停用"); return true; }
+      const bundleId = decodeURIComponent(bundleAutoSegmentRoute[1]);
+      const targets = state.assets.filter(a => !a.isDemo && a.bundleId === bundleId && isLogicalEpisodeAsset(a) && typeAllowed(currentUser, a.type));
+      if (!targets.length) { sendError(res, 404, "批次不存在或没有可预标的 Episode"); return true; }
+      const dryRun = body.dryRun !== false;
+      const overwrite = body.overwrite === true;
+      const runRes = await runAutoSegmentation(state, targets, body);
+      let appliedCount = 0, skippedHumanCount = 0;
+      if (!dryRun) {
+        const byId = new Map(targets.map(a => [a.id, a]));
+        const now = new Date().toISOString();
+        for (const item of runRes.results || []) {
+          const asset = byId.get(item.assetId);
+          if (!asset) continue;
+          const hasHumanSegs = Array.isArray(asset.temporalSegments) && asset.temporalSegments.length > 0 && asset.temporalSegmentsSource === 'human';
+          if (hasHumanSegs && !overwrite) { skippedHumanCount++; continue; }
+          asset.temporalSegments = normalizeTemporalSegments(item.segments);
+          asset.temporalSegmentsSource = 'cpu-kinematic-v1';
+          asset.temporalSegmentsUpdatedBy = `${currentUser.name} (CPU预标)`;
+          asset.temporalSegmentsUpdatedAt = now;
+          asset.updatedAt = now;
+          appliedCount++;
+        }
+        if (appliedCount > 0) {
+          audit(state, "批量应用 CPU 自动切分预标", bundleId, `应用 ${appliedCount} 条 · 跳过人工确认 ${skippedHumanCount} 条`, currentUser.name);
+          writeState(state);
+        }
+      }
+      sendJson(res, 200, { ok: true, bundleId, dryRun, appliedCount, skippedHumanCount, results: runRes.results || [], errors: runRes.errors || [] });
+      return true;
+    }
+    if (pathname === "/api/conversion-profiles") {
+      const existing = (state.conversionProfiles || []).find(p => p.id === body.id);
+      const profile = phase23Ops.normalizeConversionProfile(body.profile || body, existing);
+      profile.updatedAt = new Date().toISOString();
+      profile.updatedBy = currentUser.name;
+      state.conversionProfiles = state.conversionProfiles || phase23Ops.defaultConversionProfiles();
+      const idx = state.conversionProfiles.findIndex(p => p.id === profile.id);
+      if (idx >= 0) state.conversionProfiles[idx] = profile; else state.conversionProfiles.push(profile);
+      audit(state, "保存转换发布方案", profile.id, `${profile.name} · ${profile.qcPolicy} · ${profile.segmentMode}`, currentUser.name);
+      writeState(state);
+      sendJson(res, 200, { ok: true, profile, profiles: state.conversionProfiles });
+      return true;
+    }
+    const bundlePreflightRoute = /^\/api\/bundles\/([^/]+)\/preflight$/.exec(pathname);
+    if (bundlePreflightRoute) {
+      const bundleId = decodeURIComponent(bundlePreflightRoute[1]);
+      const trajectories = state.assets.filter(a => !a.isDemo && a.bundleId === bundleId && isLogicalEpisodeAsset(a) && typeAllowed(currentUser, a.type));
+      if (!trajectories.length) { sendError(res, 404, "数据包不存在或当前账号无权访问"); return true; }
+      const bundle = (state.bundles || []).find(b => b.id === bundleId) || { id: bundleId, name: bundleId };
+      const profiles = state.conversionProfiles || phase23Ops.defaultConversionProfiles();
+      const chosen = body.profile || profiles.find(p => p.id === body.profileId) || profiles[0];
+      const openIssues = state.issues.filter(i => i.status !== "已关闭" && trajectories.some(a => a.id === i.assetId));
+      const anns = state.annotations.filter(a => trajectories.some(t => t.id === a.assetId));
+      const report = phase23Ops.evaluateBundlePreflight({ bundleId, bundle, trajectories, openIssues, annotations: anns, profile: chosen, deliveryDir });
+      sendJson(res, 200, report);
+      return true;
+    }
+    const bundleAssignRoute = /^\/api\/bundles\/([^/]+)\/assign$/.exec(pathname);
+    if (bundleAssignRoute) {
+      const bundleId = decodeURIComponent(bundleAssignRoute[1]);
+      const bundle = (state.bundles || []).find(b => b.id === bundleId);
+      if (!bundle) { sendError(res, 404, "批次不存在"); return true; }
+      const hasAccess = state.assets.some(a => !a.isDemo && a.bundleId === bundleId && typeAllowed(currentUser, a.type));
+      if (!hasAccess) { sendError(res, 403, "当前账号无权指派该批次"); return true; }
+      bundle.assignment = phase23Ops.normalizeAssignment(body, currentUser.name);
+      bundle.updatedAt = bundle.assignment.updatedAt;
+      audit(state, "指派批次协作负责人", bundleId, `主责 ${bundle.assignment.primaryOwner || '未设'} · 标注 ${bundle.assignment.annotators.length} 人 · 复核 ${bundle.assignment.reviewers.length} 人`, currentUser.name);
+      writeState(state);
+      sendJson(res, 200, { ok: true, bundleId, assignment: bundle.assignment });
+      return true;
+    }
+    if (pathname === "/api/robots/routes") {
+      state.robotRoutes = Array.isArray(state.robotRoutes) ? state.robotRoutes : [];
+      const { record, issuedToken, isNew } = phase23Ops.upsertRobotRoute(state.robotRoutes, body, currentUser.name);
+      const idx = state.robotRoutes.findIndex(r => r.id === record.id);
+      if (idx >= 0) state.robotRoutes[idx] = record; else state.robotRoutes.unshift(record);
+      audit(state, isNew ? "登记机台目录路由" : "更新机台目录路由", record.id, `${record.sn} · ${record.sourceDirectoryRoute || record.lerobotRoute} · ${record.locked ? '已锁定' : '未锁定'}`, currentUser.name);
+      writeState(state);
+      const { tokenHash, ...publicRecord } = record;
+      sendJson(res, isNew ? 201 : 200, { ok: true, route: publicRecord, ...(issuedToken ? { token: issuedToken } : {}), routes: state.robotRoutes.map(({ tokenHash: _, ...rest }) => rest) });
+      return true;
+    }
+    const robotLockRoute = /^\/api\/robots\/routes\/([^/]+)\/lock$/.exec(pathname);
+    if (robotLockRoute) {
+      const id = decodeURIComponent(robotLockRoute[1]);
+      const route = (state.robotRoutes || []).find(r => r.id === id);
+      const updated = phase23Ops.setRobotRouteLock(route, body.locked !== false, currentUser.name, body.boundAgentId);
+      audit(state, updated.locked ? "锁定机台路由" : "解锁机台路由", updated.id, `${updated.sn} · ${updated.locked ? '绑定锁定防漂移' : '已解锁待重新配对'}`, currentUser.name);
+      writeState(state);
+      const { tokenHash, ...publicRecord } = updated;
+      sendJson(res, 200, { ok: true, route: publicRecord });
+      return true;
+    }
+    const robotRotateRoute = /^\/api\/robots\/routes\/([^/]+)\/rotate-token$/.exec(pathname);
+    if (robotRotateRoute) {
+      const id = decodeURIComponent(robotRotateRoute[1]);
+      const route = (state.robotRoutes || []).find(r => r.id === id);
+      const { route: updated, token } = phase23Ops.rotateRobotRouteToken(route, currentUser.name);
+      audit(state, "轮换机台配对令牌", updated.id, `${updated.sn} · 令牌已轮换`, currentUser.name);
+      writeState(state);
+      const { tokenHash, ...publicRecord } = updated;
+      sendJson(res, 200, { ok: true, route: publicRecord, token });
+      return true;
+    }
+    if (pathname === "/api/modules/toggle") {
+      const { states: nextStates, module: toggled } = platformModules.toggleModule(state.moduleStates, body.id, body.enabled);
+      state.moduleStates = nextStates;
+      audit(state, "切换平台扩展模块", toggled.id, `${toggled.name} → ${toggled.enabled ? '启用' : '停用'}`, currentUser.name);
+      writeState(state);
+      sendJson(res, 200, { ok: true, module: toggled, ...platformModules.listModules(state.moduleStates) });
       return true;
     }
     if (pathname === "/api/exports/convert") {
@@ -3964,7 +4317,7 @@ async function handleApi(req, res, pathname, url) {
       audit(state, "更新成员状态", member.id, `${member.name} · ${member.status}`, currentUser.name); writeAccounts(auth, state); sendJson(res, 200, { ok: true, member, members: state.members }); return true;
     }
     if (pathname === "/api/notifications/read") { state.notificationsReadAt = new Date().toISOString(); writeState(state); sendJson(res, 200, { ok: true, notificationsReadAt: state.notificationsReadAt }); return true; }
-    if (pathname === "/api/qc/run") { const ids = selectQcTargets(state, body.scope, body.model, body.targetIds).filter(asset => typeAllowed(currentUser, asset.type)).map(asset => asset.id); await inspectProductionAssets(state, ids, req.progress); const batch = runQc(state, body, currentUser, operationStartedAt); const previewJobs = queueQcPreviews(state, batch, currentUser); writeState(state); sendJson(res, 201, { ok: true, batch, previewJobs, runs: state.runs, assets: state.assets.filter(item => !item.isDemo && typeAllowed(currentUser, item.type)), issues: state.issues.filter(item => isProductionLinkedRecord(state, item) && typeAllowed(currentUser, item.type)) }); return true; }
+    if (pathname === "/api/qc/run") { const ids = selectQcTargets(state, body.scope, body.model, body.targetIds).filter(asset => typeAllowed(currentUser, asset.type)).map(asset => asset.id); await inspectProductionAssets(state, ids, req.progress, body.template); const batch = runQc(state, body, currentUser, operationStartedAt); const previewJobs = queueQcPreviews(state, batch, currentUser); writeState(state); sendJson(res, 201, { ok: true, batch, previewJobs, runs: state.runs, assets: state.assets.filter(item => !item.isDemo && typeAllowed(currentUser, item.type)), issues: state.issues.filter(item => isProductionLinkedRecord(state, item) && typeAllowed(currentUser, item.type)) }); return true; }
     if (pathname === "/api/provenance/umi-upgrade") {
       const requested = new Set((Array.isArray(body.assetIds) ? body.assetIds : []).map(String));
       const targets = state.assets.filter(asset => isUmiSessionAsset(asset) && asset.serverFile?.provenanceVersion !== 'content-sha256-v1' && (!requested.size || requested.has(asset.id)));
@@ -4178,7 +4531,7 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/health") {
     ensureStorage();
     const summary = healthStateSummary || summarizeStateForHealth(readState()), auth = readAuth(), embodiedPlugin = findEmbodiedInvocation(), officialLerobot = inspectOfficialLerobotRuntime();
-    sendJson(res, 200, { ok: true, service: "embodied-data-quality", version: SERVICE_VERSION, port, storage: "sqlite-wal", uploadMode: "resumable-chunks", importRollback: "resume-preserving-uploaded-files", serverDirectoryScan: "worker-thread", qualityManifestScan: "worker-thread", backgroundTasks: "durable-single-worker", storageReconcile: "enabled", qcEngine: "evidence-v3-embodied", physicsQc: "embodied-physics-v1", visualQc: "pure-numpy-visual-v1", datasetDiagnostics: "layer3-triage-and-layer4-toxicity-v1", signalRemedies: "reversible-geometry-safe-recipe-v1", customTeamRules: "declarative-json-v1", nasScaleEngine: "fast-index-and-tiered-storage-v1", qcJobs: qcJobs, qcCache: qcCacheDir ? "enabled" : "disabled", qcCacheLimitGb: qcCacheLimitGb, maxScanFiles: MAX_SCAN_FILES_DEFAULT, nasFastIndexDefault: NAS_FAST_INDEX_DEFAULT, nasFastCacheDefault: NAS_FAST_CACHE_DEFAULT, autoPreviewAfterQcDefault: AUTO_PREVIEW_AFTER_QC_DEFAULT, deliveryDirCustom: Boolean(process.env.DELIVERY_DIR), previewDirCustom: Boolean(process.env.PREVIEW_DIR), embodiedPlugin: embodiedPlugin ? "available" : "missing", annotationUnit: "episode-auto-import-or-task-manual", annotationAutoImport: "annotations-jsonl-and-lerobot-metadata", importPresetDetection: "auto-with-manual-override", ingestionPolicy: "preset-specific-required-groups", hdf5ImportMode: "server-directory-episode-aggregation", hdf5SequencePreset: "matching-cable-frames-folder-as-episode", episodePreview: "after-qc-auto-or-on-demand-four-camera-h264-cache", episodeSignals: "state-action-numeric-v1", previewConcurrency: 1, previewMaxWidth: 640, previewCache: "work/previews/asset/fingerprint", qcPolicy: "after-all-registered-originals-uploaded", assetDeleteScopes: "selection-bundle-folder", pipelineProgress: "upload-clean-qc-preview-annotation-conversion", stateCompaction: "closed-issues-and-qc-result-samples", uploadSessionRetention: 100, assetPageSize: 300, deliveryUnit: "episode-with-views", deliveryFormat: TRAINING_DELIVERY_FORMAT, deliveryFormats: [TRAINING_DELIVERY_FORMAT, "MCAP JSON + original videos", "Zarr v2"], deliveryConversion: "hdf5-sequence-native-or-official-lerobot-v3-loaded-and-dataloader-verified", officialLerobotRuntime: officialLerobot.status, officialLerobotVersion: officialLerobot.version, officialLerobotExpectedVersion: officialLerobot.expectedVersion, officialLerobotVerificationRequired: true, manifestPolicy: "one-per-batch", pipelineTemplate: "V6", pipelineV5Enabled: false, pipelineNodes: V6_WORKFLOW_GROUPS.reduce((sum, group) => sum + group.nodes.length, 0), engineOperators: engineOperatorCatalog(embodiedPlugin).map(item => ({ id: item.id, status: item.status })), workflowStages: WORKFLOW_STAGES.map(item => item.id), issueClosure: "server-evidence-required", productionWorkflow: "task-asset-acceptance", authMode: "local", accessControl: "role-domain-and-owner-grants", setupRequired: auth.users.length === 0, accounts: auth.users.length, ...summary });
+    sendJson(res, 200, { ok: true, service: "embodied-data-quality", version: SERVICE_VERSION, port, storage: "sqlite-wal", uploadMode: "resumable-chunks", importRollback: "resume-preserving-uploaded-files", serverDirectoryScan: "worker-thread", qualityManifestScan: "worker-thread", backgroundTasks: "durable-single-worker", storageReconcile: "enabled", qcEngine: "evidence-v3-embodied", physicsQc: "embodied-physics-v1", visualQc: "pure-numpy-visual-v1", datasetDiagnostics: "layer3-triage-and-layer4-toxicity-v1", signalRemedies: "reversible-geometry-safe-recipe-v1", customTeamRules: "declarative-json-v1", nasScaleEngine: "fast-index-and-tiered-storage-v1", gradedImageSampling: "template-aware-v1", robotProfiles: "teleop-and-research-v1", taskResourcePool: "row-level-sqlite-v1", keyboardQcWorkbench: "multi-track-tier-v1", autoSegmentation: "cpu-kinematic-v1", conversionProfiles: "parameterized-preflight-v1", robotRouteGovernance: "bind-lock-v1", workloadAnalytics: "deduplicated-v1", operationsLedger: "disk-and-raw-ledger-v1", modularArchitecture: "core-and-extensions-v1", qcJobs: qcJobs, qcCache: qcCacheDir ? "enabled" : "disabled", qcCacheLimitGb: qcCacheLimitGb, maxScanFiles: MAX_SCAN_FILES_DEFAULT, nasFastIndexDefault: NAS_FAST_INDEX_DEFAULT, nasFastCacheDefault: NAS_FAST_CACHE_DEFAULT, autoPreviewAfterQcDefault: AUTO_PREVIEW_AFTER_QC_DEFAULT, deliveryDirCustom: Boolean(process.env.DELIVERY_DIR), previewDirCustom: Boolean(process.env.PREVIEW_DIR), embodiedPlugin: embodiedPlugin ? "available" : "missing", annotationUnit: "episode-auto-import-or-task-manual", annotationAutoImport: "annotations-jsonl-and-lerobot-metadata", importPresetDetection: "auto-with-manual-override", ingestionPolicy: "preset-specific-required-groups", hdf5ImportMode: "server-directory-episode-aggregation", hdf5SequencePreset: "matching-cable-frames-folder-as-episode", episodePreview: "after-qc-auto-or-on-demand-four-camera-h264-cache", episodeSignals: "state-action-numeric-v1", previewConcurrency: 1, previewMaxWidth: 640, previewCache: "work/previews/asset/fingerprint", qcPolicy: "after-all-registered-originals-uploaded", assetDeleteScopes: "selection-bundle-folder", pipelineProgress: "upload-clean-qc-preview-annotation-conversion", stateCompaction: "closed-issues-and-qc-result-samples", uploadSessionRetention: 100, assetPageSize: 300, deliveryUnit: "episode-with-views", deliveryFormat: TRAINING_DELIVERY_FORMAT, deliveryFormats: [TRAINING_DELIVERY_FORMAT, "MCAP JSON + original videos", "Zarr v2"], deliveryConversion: "hdf5-sequence-native-or-official-lerobot-v3-loaded-and-dataloader-verified", officialLerobotRuntime: officialLerobot.status, officialLerobotVersion: officialLerobot.version, officialLerobotExpectedVersion: officialLerobot.expectedVersion, officialLerobotVerificationRequired: true, manifestPolicy: "one-per-batch", pipelineTemplate: "V6", pipelineV5Enabled: false, pipelineNodes: V6_WORKFLOW_GROUPS.reduce((sum, group) => sum + group.nodes.length, 0), engineOperators: engineOperatorCatalog(embodiedPlugin).map(item => ({ id: item.id, status: item.status })), workflowStages: WORKFLOW_STAGES.map(item => item.id), issueClosure: "server-evidence-required", productionWorkflow: "task-asset-acceptance", authMode: "local", accessControl: "role-domain-and-owner-grants", setupRequired: auth.users.length === 0, accounts: auth.users.length, ...summary });
     return;
   }
   if (await handleApi(req, res, pathname, url)) return;

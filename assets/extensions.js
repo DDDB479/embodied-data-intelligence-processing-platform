@@ -443,7 +443,7 @@
     const assets=getAssets();
     return assets.filter(isLogicalEpisodeAsset).map(asset=>{
       const index=episodeIndexForAsset(asset),frames=Number(asset.frameCount??asset.serverFile?.contentCheck?.recordCount??0)||null,preview=episodePreviewStates.get(asset.id)||null,videoSources=episodeVideoSources(asset,index,assets),generatedPreview=isSequenceAsset(asset)||isUmiSessionAsset(asset),externalVideo=!generatedPreview&&videoSources.length>0,fps=Number(asset.inspection?.production?.hdf5?.sequence?.observedFps||asset.inspection?.production?.umi?.metrics?.cameraFps||preview?.preview?.fps||asset.mediaMetadata?.fps||20),duration=preview?.preview?.durationSeconds??(frames&&fps?frames/fps:null);
-      return {id:`${asset.bundleId}:EP-${String(index??0).padStart(6,'0')}`,assetId:asset.id,bundleId:asset.bundleId,episodeIndex:index,type:asset.type,scene:asset.scene,task:asset.bundleName||asset.name,duration:duration?formatDurationSeconds(duration):'--',durationSeconds:duration||null,frames:frames||'--',score:asset.lastQcAt?asset.score:0,status:asset.status||'待质检',externalVideo,generatedPreview,previewStatus:preview?.status||(externalVideo?'ready':'not_generated'),preview:preview?.preview||null,previewMessage:preview?.message||''};
+      return {id:`${asset.bundleId}:EP-${String(index??0).padStart(6,'0')}`,assetId:asset.id,bundleId:asset.bundleId,episodeIndex:index,type:asset.type,scene:asset.scene,task:asset.bundleName||asset.name,fps,frameCount:frames||0,duration:duration?formatDurationSeconds(duration):'--',durationSeconds:duration||null,frames:frames||'--',score:asset.lastQcAt?asset.score:0,status:asset.status||'待质检',qualityTier:asset.qualityTier||null,qualityTierNote:asset.qualityTierNote||'',segments:Array.isArray(asset.temporalSegments)?asset.temporalSegments:[],externalVideo,generatedPreview,previewStatus:preview?.status||(externalVideo?'ready':'not_generated'),preview:preview?.preview||null,previewMessage:preview?.message||''};
     });
   }
   async function refreshEpisodePreviewStates(poll=true){
@@ -653,6 +653,17 @@
       <div class="workflow-next"><div><span class="eyebrow">${next.done?'当前结果':'下一步'}</span><b>${next.label}</b><small>${escapeHtml(next.detail)}</small></div><button class="btn primary" data-workflow-action="${next.action}">${actions[next.action]}</button></div>
       <div class="batch-operation-grid"><article><h3>检查与问题</h3><p>${latestQc?`最近检查：${escapeHtml(latestQc.id)} · 通过率 ${latestQc.passRate}%`:'尚未执行完整检查'}</p>${issues.slice(0,4).map(issue=>`<button class="batch-issue-link" data-batch-issue="${escapeHtml(issue.id)}"><b>${escapeHtml(issue.metric)}</b><small>${escapeHtml(issue.relativePath||issue.assetName)} · ${escapeHtml(issue.detail)}</small></button>`).join('')}${issues.length>4?`<button class="btn" data-workflow-action="issues">查看全部 ${issues.length} 项问题</button>`:''}</article><article><h3>标注与审核</h3><p>选择任务或数据集，维护一次标准；支持自动保存、批量送审和异常处理。</p><h3>验收与交付</h3><p>${escapeHtml(selected?.status||'等待导入')} · ${blocked.length?escapeHtml(blocked.join('；')):'当前门禁已满足'}</p></article></div>
       <section class="batch-diag-panel" id="batchDiagnosticsSection"><div class="batch-diag-head"><div><h3>具身批次诊断与训练毒性看板</h3><small>Layer-3 运动学成败初筛（只置顶不删）· Layer-4 多模态动作冲突 · 8×8 工作空间覆盖热力图 · 多样性去重</small></div><div class="batch-diag-actions"><span class="physics-badge" id="workflowRecipePill">修片配方检测中</span><button class="btn" id="workflowRunDiagnostics" type="button"${selected?'':' disabled'}>运行批次诊断</button></div></div><div class="batch-diag-body" id="batchDiagnosticsBody"><div class="empty-inline" style="padding:14px">${selected?'点击“运行批次诊断”分析当前批次的成败初筛、动作冲突与空间覆盖热力图（纯只读不动原盘）。':'请先导入一个数据集批次'}</div></div></section>
+      <section class="p23-card" id="workflowCollabPanel">
+        <div class="p23-head"><div><h3>批次协作指派与 CPU 运动学自动切分预标</h3><small>指派主责人/标注员/复核员（联动“我的待办”与工作量对账）；支持零 GPU 成本 CPU 自动预标试跑与批量应用</small></div><div class="row-actions"><button class="btn" id="wfAutoSegDryRun" type="button"${selected?'':' disabled'}>CPU 预标试跑（不落盘）</button><button class="btn primary" id="wfAutoSegApply" type="button"${selected?'':' disabled'}>批量应用自动预标</button></div></div>
+        <div class="p23-row-form">
+          <div class="field"><label>主责人</label><input class="input" id="wfAssignOwner" placeholder="成员姓名" value="${escapeHtml(selected?.assignment?.primaryOwner||'')}" /></div>
+          <div class="field"><label>标注/切分协作（逗号分隔）</label><input class="input" id="wfAssignAnnotators" placeholder="例如：张三, 李四" value="${escapeHtml((selected?.assignment?.annotators||[]).join(', '))}" /></div>
+          <div class="field"><label>质检复核协作（逗号分隔）</label><input class="input" id="wfAssignReviewers" placeholder="例如：王五" value="${escapeHtml((selected?.assignment?.reviewers||[]).join(', '))}" /></div>
+          <div class="field"><label>班次</label><select class="select" id="wfAssignShift"><option value="all">全天</option><option value="day"${selected?.assignment?.shift==='day'?' selected':''}>早班 (day)</option><option value="night"${selected?.assignment?.shift==='night'?' selected':''}>晚班 (night)</option></select></div>
+          <button class="btn" id="wfAssignSave" type="button"${selected?'':' disabled'}>保存批次指派</button>
+        </div>
+        <div id="wfAutoSegSummary" class="ops-note" style="margin:0">选择批次后可执行 CPU 自动切分试跑，人工已保存的分段默认受保护不会被覆盖。</div>
+      </section>
       <details class="production-details"><summary>V6 高级流程与未接入节点</summary><div id="batchV6Details"></div></details>
       <details class="production-details"><summary>批次证据与门禁明细</summary><p>批次：${escapeHtml(selected?.id||'--')} · 原始文件 ${assets.filter(asset=>asset.serverFile).length}/${assets.length} · 最近检查 ${escapeHtml(latestQc?.id||'未执行')} · 标注审核 ${reviewed?'已通过':'未通过'} · 当前交付 ${escapeHtml(output?.id||'未建立')}</p><p>证据通过后台任务持久保存，刷新或断网不会清空任务。检查失败和未接入能力会保留明确状态。</p></details></section>`;
   }
@@ -673,42 +684,111 @@
     document.querySelectorAll('[data-batch-issue]').forEach(button=>button.onclick=()=>openIssueEditor(button.dataset.batchIssue));
     const deepCheck=document.getElementById('workflowDeepCheck');if(deepCheck)deepCheck.onclick=workflowDeepCheck;
     const diagBtn=document.getElementById('workflowRunDiagnostics');if(diagBtn&&activeWorkflowBundleId){diagBtn.onclick=()=>loadBundleDiagnostics(activeWorkflowBundleId,true);if(bundleDiagnosticsUiCache.has(activeWorkflowBundleId))loadBundleDiagnostics(activeWorkflowBundleId,false);else{const pill=document.getElementById('workflowRecipePill');if(pill)rawFetch(`/api/bundles/${encodeURIComponent(activeWorkflowBundleId)}/recipe`,{cache:'no-store'}).then(r=>r.json()).then(d=>{if(d?.ok){const count=Object.keys(d.recipe?.episodes||{}).length;pill.textContent=count?`已配 ${count} 条可逆修片配方`:'未配置修片配方';pill.className=`physics-badge ${count?'info':''}`}}).catch(()=>{})}}
+    const assignSave=document.getElementById('wfAssignSave');
+    if(assignSave&&activeWorkflowBundleId){
+      assignSave.onclick=async()=>{
+        assignSave.disabled=true;
+        try{
+          const payload={primaryOwner:document.getElementById('wfAssignOwner')?.value.trim()||'',annotators:document.getElementById('wfAssignAnnotators')?.value||'',reviewers:document.getElementById('wfAssignReviewers')?.value||'',shift:document.getElementById('wfAssignShift')?.value||'all'};
+          const resp=await rawFetch(`/api/bundles/${encodeURIComponent(activeWorkflowBundleId)}/assign`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}),data=await resp.json();
+          if(!resp.ok||data.ok!==true)throw new Error(data.error||'保存指派失败');
+          showToast('批次协作指派已保存，已同步到成员待办与工作量对账');
+        }catch(error){showToast(error.message)}finally{assignSave.disabled=false}
+      };
+    }
+    const runBatchAutoSeg=async dryRun=>{
+      if(!activeWorkflowBundleId)return;
+      const btn=document.getElementById(dryRun?'wfAutoSegDryRun':'wfAutoSegApply'),box=document.getElementById('wfAutoSegSummary');
+      if(btn)btn.disabled=true;
+      if(box)box.textContent=dryRun?'正在运行全批 CPU 运动学自动切分试跑（只读不写入）…':'正在批量应用 CPU 自动切分预标（保留人工确认分段）…';
+      try{
+        const resp=await rawFetch(`/api/bundles/${encodeURIComponent(activeWorkflowBundleId)}/auto-segment`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dryRun,overwrite:false})}),data=await resp.json();
+        if(!resp.ok||data.ok!==true)throw new Error(data.error||'CPU 自动预标失败');
+        const totalSegs=(data.results||[]).reduce((sum,r)=>sum+(r.segments?.length||0),0);
+        if(box)box.textContent=dryRun?`试跑完成（未落盘）：分析 ${(data.results||[]).length} 条 Episode，建议生成 ${totalSegs} 个时间轴片段；确认满意后可点击“批量应用自动预标”。`:`批量预标已应用：写入 ${data.appliedCount} 条 Episode（共 ${totalSegs} 个片段），保护跳过 ${data.skippedHumanCount} 条人工已确认记录。`;
+        if(!dryRun)await syncServerState();
+        showToast(dryRun?'CPU 自动切分试跑完成':'批量 CPU 自动预标已保存');
+      }catch(error){if(box)box.textContent=error.message;showToast(error.message)}finally{if(btn)btn.disabled=false}
+    };
+    document.getElementById('wfAutoSegDryRun')?.addEventListener('click',()=>runBatchAutoSeg(true));
+    document.getElementById('wfAutoSegApply')?.addEventListener('click',()=>runBatchAutoSeg(false));
   }
-  function episodeTemplate(){const episodes=getEpisodes(),playable=episodes.filter(item=>item.previewStatus==='ready').length,pending=episodes.filter(item=>['待深检','待复核','待质检'].includes(item.status)).length,blocked=episodes.filter(item=>item.status!=='已通过').length;return m(`
+  const selectedEpisodeAssetIds=new Set();
+  function qualityTierBadge(tier){
+    if(tier==='S')return '[span class="tier-pill tier-s"]通过 S · 精选[/span]';
+    if(tier==='A')return '[span class="tier-pill tier-a"]通过 A[/span]';
+    if(tier==='fail')return '[span class="tier-pill tier-fail"]不通过[/span]';
+    return '[span class="tier-pill tier-none"]未定级[/span]';
+  }
+  function episodeTemplate(){const episodes=getEpisodes(),playable=episodes.filter(item=>item.previewStatus==='ready').length,tierS=episodes.filter(item=>item.qualityTier==='S').length,tierA=episodes.filter(item=>item.qualityTier==='A').length,blocked=episodes.filter(item=>item.status!=='已通过'||item.qualityTier==='fail').length;return m(`
     [div class="ext-kpis"]
       [div class="ext-kpi"][span]已登记 Episode[/span][b]${episodes.length}[/b][small]已排除演示资产[/small][/div]
       [div class="ext-kpi"][span]可播放预览[/span][b id="episodePlayableKpi"]${playable}[/b][small]四路 HDF5 或原始视频已就绪[/small][/div]
-      [div class="ext-kpi"][span]待人工复核[/span][b]${pending}[/b][small]待深检、待复核或待质检[/small][/div]
-      [div class="ext-kpi"][span]质量门禁拦截[/span][b]${blocked}[/b][small]待补传或存在高优先级问题[/small][/div]
+      [div class="ext-kpi"][span]人工评级 S / A[/span][b]${tierS} / ${tierA}[/b][small]精选 S 级与普通 A 级已复核[/small][/div]
+      [div class="ext-kpi"][span]门禁拦截 / 不通过[/span][b]${blocked}[/b][small]待补传、存在高优问题或人工判不通过[/small][/div]
     [/div]
     [div class="ops-note" id="assetPaginationNotice" style="margin:12px 0"]资产分页状态加载中[/div]
     [section class="panel"]
-      [div class="panel-head"][div][div class="panel-title"]Episode 与轨迹浏览[/div][div class="panel-sub"]查看真实轨迹、四路同步预览和已有质检证据[/div][/div][div class="row-actions"][button class="btn" id="generateAllPreviews"][i data-lucide="images"][/i]生成全部预览[/button][button class="btn primary" id="runQcBtn"][i data-lucide="play-circle"][/i]运行批量质检[/button][/div][/div]
+      [div class="panel-head"][div][div class="panel-title"]Episode 与轨迹浏览（键盘加速质检工作台）[/div][div class="panel-sub"]点开任意 Episode 可使用快捷键（A/D 帧步进、I/O 设分段、S/F/N/T/X 标类型、P/Shift+P 定级 A/S、Enter 下一条）[/div][/div][div class="row-actions"][button class="btn" id="generateAllPreviews"][i data-lucide="images"][/i]生成全部预览[/button][button class="btn primary" id="runQcBtn"][i data-lucide="play-circle"][/i]运行批量质检[/button][/div][/div]
       [div class="ext-toolbar"]
         [div class="search"][i data-lucide="search"][/i][input id="episodeSearch" placeholder="搜索 Episode、场景或任务" /][/div]
         [select class="filter-select" id="episodeType"][option value="all"]全部类型[/option][option]UMI[/option][option]EGO[/option][option]遥操[/option][/select]
         [select class="filter-select" id="episodeStatus"][option value="all"]全部状态[/option][option]已通过[/option][option]待深检[/option][option]待补传[/option][option]问题[/option][option]待质检[/option][/select]
+        [select class="filter-select" id="episodeTier"][option value="all"]全部评级[/option][option value="ungraded"]未定级[/option][option value="S"]通过 S（精选）[/option][option value="A"]通过 A（普通）[/option][option value="fail"]不通过[/option][/select]
         [span class="spacer"][/span][button class="btn filter-clear" id="episodeClearFilters" type="button" hidden][i data-lucide="filter-x"][/i]清除筛选 [span class="count"]0[/span][/button][button class="btn" id="episodeExport"][i data-lucide="download"][/i]导出筛选结果[/button]
       [/div]
-      [div class="table-scroll"][table class="module-table ext-table"][thead][tr][th]Episode[/th][th]预览[/th][th]类型[/th][th]场景 / 任务[/th][th]时长[/th][th]帧数[/th][th]质量分[/th][th]状态[/th][/tr][/thead][tbody id="episodeRows"][/tbody][/table][/div]
+      [div class="wb-batch-bar" id="episodeBatchTierBar" hidden]
+        [span id="episodeBatchSelectedText"]已选 0 条 Episode[/span]
+        [button class="btn" type="button" data-batch-tier="S"]批量通过 S（精选）[/button]
+        [button class="btn" type="button" data-batch-tier="A"]批量通过 A[/button]
+        [button class="btn" type="button" data-batch-tier="fail"]批量标为不通过[/button]
+        [button class="btn" type="button" data-batch-tier=""]清除评级[/button]
+      [/div]
+      [div class="table-scroll"][table class="module-table ext-table"][thead][tr][th style="width:32px"][input type="checkbox" id="episodeSelectAll" aria-label="全选当前筛选 Episode" /][/th][th]Episode[/th][th]预览[/th][th]类型[/th][th]场景 / 任务[/th][th]时长 / 帧数[/th][th]质量分[/th][th]人工评级 / 分段[/th][th]状态[/th][/tr][/thead][tbody id="episodeRows"][/tbody][/table][/div]
     [/section]`)}
+  function getFilteredEpisodes(){
+    const query=(document.getElementById('episodeSearch')?.value||'').toLowerCase(),type=document.getElementById('episodeType')?.value||'all',status=document.getElementById('episodeStatus')?.value||'all',tier=document.getElementById('episodeTier')?.value||'all';
+    return getEpisodes().filter(ep=>(type==='all'||ep.type===type)&&(status==='all'||ep.status===status)&&(tier==='all'||(tier==='ungraded'?!ep.qualityTier:ep.qualityTier===tier))&&(`${ep.id} ${ep.scene} ${ep.task}`.toLowerCase().includes(query)));
+  }
+  function syncBatchTierBar(){
+    const bar=document.getElementById('episodeBatchTierBar'),text=document.getElementById('episodeBatchSelectedText');
+    if(!bar)return;
+    bar.hidden=selectedEpisodeAssetIds.size===0;
+    if(text)text.textContent=`已选 ${selectedEpisodeAssetIds.size} 条 Episode`;
+  }
   function renderEpisodeRows(){
     const body=document.getElementById('episodeRows');if(!body)return;
-    const query=(document.getElementById('episodeSearch')?.value||'').toLowerCase(),type=document.getElementById('episodeType')?.value||'all',status=document.getElementById('episodeStatus')?.value||'all';
-    const rows=getEpisodes().filter(ep=>(type==='all'||ep.type===type)&&(status==='all'||ep.status===status)&&(`${ep.id} ${ep.scene} ${ep.task}`.toLowerCase().includes(query)));
-    const activeFilterCount=[Boolean(query),type!=='all',status!=='all'].filter(Boolean).length,notice=document.getElementById('assetPaginationNotice'),clear=document.getElementById('episodeClearFilters');if(notice)notice.innerHTML=`当前已加载 ${getAssets().length}/${assetPageMeta.total} 个资产${assetPageMeta.hasMore?'；更早资产可按需分页加载':'；全部资产已加载'}<span class="pagination-result"> · 当前筛选 ${rows.length} 条 Episode</span>`;if(clear){clear.hidden=!activeFilterCount;const badge=clear.querySelector('.count');if(badge)badge.textContent=String(activeFilterCount)}
-    body.innerHTML=rows.length?rows.map(ep=>m(`[tr data-id="${escapeHtml(ep.id)}"][td]${escapeHtml(ep.id)}[/td][td]${episodePreviewAction(ep)}[/td][td]${typeBadge(ep.type)}[/td][td][b]${escapeHtml(ep.scene)}[/b][br][small]${escapeHtml(ep.task)}[/small][/td][td]${ep.duration}[/td][td]${escapeHtml(ep.frames)}[/td][td][span class="quality-score ${scoreClass(ep.score)}"]${ep.score?ep.score.toFixed(1):'--'}[/span][/td][td]${statusBadge(ep.status)}[/td][/tr]`)).join(''):m('[tr][td colspan="8"][div class="empty-inline"]没有符合条件的 Episode[/div][/td][/tr]');
+    const query=(document.getElementById('episodeSearch')?.value||'').toLowerCase(),type=document.getElementById('episodeType')?.value||'all',status=document.getElementById('episodeStatus')?.value||'all',tier=document.getElementById('episodeTier')?.value||'all';
+    const rows=getFilteredEpisodes();
+    const activeFilterCount=[Boolean(query),type!=='all',status!=='all',tier!=='all'].filter(Boolean).length,notice=document.getElementById('assetPaginationNotice'),clear=document.getElementById('episodeClearFilters');if(notice)notice.innerHTML=`当前已加载 ${getAssets().length}/${assetPageMeta.total} 个资产${assetPageMeta.hasMore?'；更早资产可按需分页加载':'；全部资产已加载'}<span class="pagination-result"> · 当前筛选 ${rows.length} 条 Episode</span>`;if(clear){clear.hidden=!activeFilterCount;const badge=clear.querySelector('.count');if(badge)badge.textContent=String(activeFilterCount)}
+    body.innerHTML=rows.length?rows.map(ep=>m(`[tr data-id="${escapeHtml(ep.id)}"][td][input type="checkbox" data-ep-select="${escapeHtml(ep.assetId)}"${selectedEpisodeAssetIds.has(ep.assetId)?' checked':''} /][/td][td]${escapeHtml(ep.id)}[/td][td]${episodePreviewAction(ep)}[/td][td]${typeBadge(ep.type)}[/td][td][b]${escapeHtml(ep.scene)}[/b][br][small]${escapeHtml(ep.task)}[/small][/td][td]${ep.duration}[br][small]${escapeHtml(ep.frames)} 帧[/small][/td][td][span class="quality-score ${scoreClass(ep.score)}"]${ep.score?ep.score.toFixed(1):'--'}[/span][/td][td]${qualityTierBadge(ep.qualityTier)}${ep.segments?.length?`[span class="seg-count-badge"]${ep.segments.length} 段[/span]`:''}[/td][td]${statusBadge(ep.status)}[/td][/tr]`)).join(''):m('[tr][td colspan="9"][div class="empty-inline"]没有符合条件的 Episode[/div][/td][/tr]');
     body.querySelectorAll('tr[data-id]').forEach(row=>row.onclick=()=>openEpisode(row.dataset.id));
+    body.querySelectorAll('[data-ep-select]').forEach(box=>box.onclick=event=>{event.stopPropagation();if(box.checked)selectedEpisodeAssetIds.add(box.dataset.epSelect);else selectedEpisodeAssetIds.delete(box.dataset.epSelect);syncBatchTierBar()});
     body.querySelectorAll('[data-episode-preview]').forEach(button=>button.onclick=event=>{event.stopPropagation();const action=button.dataset.episodePreview,id=button.dataset.assetId;if(action==='play')openEpisode(button.dataset.episodeId);else requestEpisodePreview(id,true)});
+    syncBatchTierBar();
   }
   function episodePreviewAction(ep){const asset=getAssets().find(item=>item.id===ep.assetId),state=episodePreviewStates.get(ep.assetId),status=state?.status||ep.previewStatus;if(ep.externalVideo)return m(`[button class="btn episode-preview-button" data-episode-preview="play" data-episode-id="${escapeHtml(ep.id)}"][i data-lucide="play"][/i]播放[/button]`);if(!ep.generatedPreview)return '--';if(status==='ready')return m(`[button class="btn episode-preview-button" data-episode-preview="play" data-episode-id="${escapeHtml(ep.id)}"][i data-lucide="play"][/i]播放[/button]`);if(['queued','running'].includes(status)){const pct=state?.total?Math.round(Number(state.completed||0)/Number(state.total)*100):0;return m(`[span class="status medium"]${status==='queued'?'排队':'生成中'} ${pct}%[/span]`)}if(status==='failed')return m(`[button class="btn episode-preview-button" data-episode-preview="generate" data-asset-id="${escapeHtml(ep.assetId)}"][i data-lucide="refresh-cw"][/i]重试[/button]`);return m(`[button class="btn episode-preview-button" data-episode-preview="generate" data-asset-id="${escapeHtml(ep.assetId)}"][i data-lucide="images"][/i]生成[/button]`)}
   function bindEpisodes(){
+    selectedEpisodeAssetIds.clear();
     renderEpisodeRows();
-    ['episodeSearch','episodeType','episodeStatus'].forEach(id=>document.getElementById(id).addEventListener(id==='episodeSearch'?'input':'change',renderEpisodeRows));
-    const clear=document.getElementById('episodeClearFilters');if(clear)clear.onclick=()=>{const search=document.getElementById('episodeSearch');if(search)search.value='';['episodeType','episodeStatus'].forEach(id=>{const node=document.getElementById(id);if(node)node.value='all'});renderEpisodeRows()};
+    ['episodeSearch','episodeType','episodeStatus','episodeTier'].forEach(id=>document.getElementById(id)?.addEventListener(id==='episodeSearch'?'input':'change',renderEpisodeRows));
+    const clear=document.getElementById('episodeClearFilters');if(clear)clear.onclick=()=>{const search=document.getElementById('episodeSearch');if(search)search.value='';['episodeType','episodeStatus','episodeTier'].forEach(id=>{const node=document.getElementById(id);if(node)node.value='all'});renderEpisodeRows()};
+    const selectAll=document.getElementById('episodeSelectAll');if(selectAll)selectAll.onchange=()=>{const visibleRows=getFilteredEpisodes();if(selectAll.checked)visibleRows.forEach(ep=>selectedEpisodeAssetIds.add(ep.assetId));else visibleRows.forEach(ep=>selectedEpisodeAssetIds.delete(ep.assetId));renderEpisodeRows()};
+    document.querySelectorAll('[data-batch-tier]').forEach(button=>button.onclick=async()=>{
+      const ids=[...selectedEpisodeAssetIds];if(!ids.length)return;
+      const tier=button.dataset.batchTier||null;button.disabled=true;
+      try{
+        const resp=await rawFetch('/api/episodes/qc-tier-batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({assetIds:ids,tier})}),data=await resp.json();
+        if(!resp.ok||data.ok!==true)throw new Error(data.error||'批量定级失败');
+        const byId=new Map((data.updated||[]).map(item=>[item.id,item]));
+        const nextAssets=getAssets().map(asset=>byId.has(asset.id)?{...asset,...byId.get(asset.id)}:asset);
+        saveAssets(nextAssets);selectedEpisodeAssetIds.clear();if(selectAll)selectAll.checked=false;renderEpisodeRows();
+        showToast(`已将 ${data.count} 条 Episode 设为 ${tier||'未定级'}`);
+      }catch(error){showToast(error.message)}finally{button.disabled=false}
+    });
     document.getElementById('runQcBtn').onclick=runQualityChecks;
     document.getElementById('generateAllPreviews').onclick=async event=>{const button=event.currentTarget;button.disabled=true;try{for(const asset of getAssets().filter(asset=>isSequenceAsset(asset)||isUmiSessionAsset(asset))){if(episodePreviewStates.get(asset.id)?.status!=='ready')await requestEpisodePreview(asset.id,false)}showToast('尚未生成的 Episode 已加入预览队列')}finally{button.disabled=false}};
-    document.getElementById('episodeExport').onclick=()=>downloadCsv('episode-filter.csv',getEpisodes().map(ep=>({Episode:ep.id,类型:ep.type,场景:ep.scene,任务:ep.task,时长:ep.duration,帧数:ep.frames,预览:ep.previewStatus,质量分:ep.score,状态:ep.status})));
+    document.getElementById('episodeExport').onclick=()=>downloadCsv('episode-filter.csv',getFilteredEpisodes().map(ep=>({Episode:ep.id,类型:ep.type,场景:ep.scene,任务:ep.task,时长:ep.duration,帧数:ep.frames,预览:ep.previewStatus,质量分:ep.score,人工评级:ep.qualityTier||'未定级',分段数:ep.segments?.length||0,状态:ep.status})));
     refreshEpisodePreviewStates(true);
   }
   function evalAsset(){throw new Error('本地模拟质检已停用，请使用服务端证据型质检')}
@@ -776,7 +856,7 @@
       panel.innerHTML=m(`[div class="signal-panel-head"][div][div class="signal-panel-title"]State / Action 数值轨迹[/div][div class="signal-panel-sub"]${escapeHtml(payload.frameCount||0)} 帧 · ${escapeHtml((payload.fps??'--'))} FPS · ${escapeHtml(signalMetric(payload.durationSeconds,2))} 秒；曲线游标与视频同步${segments.length?`，叠加 ${segments.length} 个动作分段`:''}[/div][/div][div class="signal-metrics" id="episodeSignalMetrics"] [/div][/div][div class="signal-controls"][label]通道组[/label][select id="episodeSignalGroup"]${groups.map(group=>`<option value="${escapeHtml(group.id)}">${escapeHtml(group.label)}</option>`).join('')}[/select][label]通道[/label][select id="episodeSignalChannel"></select][/div][div class="signal-chart-wrap"][canvas class="signal-chart" id="episodeSignalChart" aria-label="State 和 Action 时序曲线"][/canvas][div class="signal-legend"][span][i class="state"][/i]state[/span][span][i class="action"][/i]action[/span][span][i class="remedy"][/i]修片预览[/span][span]${segments.length?'半透明色块为动作分段；':''}点击曲线可跳转全部视频[/span][/div][/div]${trajectoryMarkup}[div class="signal-coordinate${coordinateClass}"][i data-lucide="${coordinate.verified?'badge-check':'triangle-alert'}"][/i][span]${escapeHtml(coordinate.note||'当前坐标参考系未验证')}[/span][/div]`);lucide.createIcons();
       const groupSelect=panel.querySelector('#episodeSignalGroup'),channelSelect=panel.querySelector('#episodeSignalChannel'),canvas=panel.querySelector('#episodeSignalChart'),metricBox=panel.querySelector('#episodeSignalMetrics'),videos=[...dialog.querySelectorAll('[data-preview-video]')],master=videos[0];
       const updateMetrics=channel=>{const metrics=channel.metrics||{};metricBox.innerHTML=[['MAE',metrics.mae],['P95 误差',metrics.p95AbsError],['最大误差',metrics.maxAbsError],['相关系数',metrics.correlation]].map(([label,value])=>m(`[div class="signal-metric"][span]${label}[/span][b]${signalMetric(value)}[/b][/div]`)).join('')};
-      const trajectoryCanvas=panel.querySelector('#episodePoseTrajectory'),draw=()=>{const channel=channels.get(channelSelect.value),currentTime=Number(master?.currentTime||0);if(channel){updateMetrics(channel);drawEpisodeSignalChart(canvas,payload,channel,currentTime,segments,dialog._remedyOverlay||[])}if(trajectoryCanvas)drawEpisodePoseTrajectory(trajectoryCanvas,payload,currentTime)};
+      const trajectoryCanvas=panel.querySelector('#episodePoseTrajectory'),draw=()=>{const channel=channels.get(channelSelect.value),currentTime=Number(master?.currentTime||0),activeSegments=Array.isArray(dialog._workbenchSegments)&&dialog._workbenchSegments.length?dialog._workbenchSegments:segments;if(channel){updateMetrics(channel);drawEpisodeSignalChart(canvas,payload,channel,currentTime,activeSegments,dialog._remedyOverlay||[])}if(trajectoryCanvas)drawEpisodePoseTrajectory(trajectoryCanvas,payload,currentTime)};
       dialog._redrawEpisodeSignals=draw;
       const fillChannels=()=>{const group=groups.find(item=>item.id===groupSelect.value)||groups[0],available=(group?.channelIds||[]).map(id=>channels.get(id)).filter(Boolean);channelSelect.innerHTML=available.map(channel=>`<option value="${escapeHtml(channel.id)}">${escapeHtml(channel.label)}${channel.unit?` (${escapeHtml(channel.unit)})`:''}</option>`).join('');draw()};groupSelect.onchange=fillChannels;channelSelect.onchange=draw;canvas.onclick=event=>{const rect=canvas.getBoundingClientRect(),plotLeft=48,plotRight=rect.width-14,ratio=Math.max(0,Math.min(1,(event.clientX-rect.left-plotLeft)/(plotRight-plotLeft))),duration=Number(payload.times?.[payload.times.length-1]||0),time=ratio*duration;videos.forEach(video=>{try{video.currentTime=Math.min(time,Number(video.duration)||time)}catch{}});draw()};if(master)master.addEventListener('timeupdate',draw);fillChannels();setTimeout(draw,0);
     }catch(error){panel.innerHTML=m(`[div class="signal-error"]数值轨迹无法读取：${escapeHtml(error.message)}[/div]`) }
@@ -890,16 +970,254 @@
     panel.querySelector('#refinerySaveBtn')?.addEventListener('click',()=>saveRecipe(false));
     panel.querySelector('#refineryClearBtn')?.addEventListener('click',()=>saveRecipe(true));
   }
+  let activeEpisodeKeydownHandler=null;
+  function cleanupEpisodeKeydown(){
+    if(activeEpisodeKeydownHandler){window.removeEventListener('keydown',activeEpisodeKeydownHandler);activeEpisodeKeydownHandler=null}
+  }
+  function bindEpisodeWorkbench(dialog,ep,trajectory){
+    cleanupEpisodeKeydown();
+    if(!trajectory)return;
+    const fps=Math.max(1,Number(ep.fps||20));
+    const totalFrames=Math.max(1,Number(ep.frameCount||Math.round((ep.durationSeconds||1)*fps)||1));
+    const videos=[...dialog.querySelectorAll('[data-preview-video]')],master=videos[0];
+    const controlsBar=dialog.querySelector('.episode-preview-controls');
+    let frameReadout=null;
+    const getCurrentFrame=()=>{if(!master)return 0;const t=Number(master.currentTime||0);return Math.max(0,Math.min(totalFrames-1,Math.round(t*fps)))};
+    const seekToFrame=frame=>{
+      const target=Math.max(0,Math.min(totalFrames-1,Math.round(frame)));
+      const time=target/fps;
+      videos.forEach(video=>{try{video.currentTime=Number.isFinite(video.duration)?Math.min(time,video.duration):time}catch{}});
+      const seek=dialog.querySelector('#episodePreviewSeek');if(seek)seek.value=String(time);
+      updatePlayhead();
+      dialog._redrawEpisodeSignals?.();
+    };
+    const stepFrames=delta=>seekToFrame(getCurrentFrame()+delta);
+    if(controlsBar&&master){
+      const stepWrap=document.createElement('div');stepWrap.className='wb-step-group';
+      stepWrap.innerHTML='<button type="button" class="wb-step-btn" data-step="-5" title="后退 5 帧 (Shift+A)">-5</button><button type="button" class="wb-step-btn" data-step="-1" title="上一帧 (A)">-1</button><button type="button" class="wb-step-btn" data-step="1" title="下一帧 (D)">+1</button><button type="button" class="wb-step-btn" data-step="5" title="前进 5 帧 (Shift+D)">+5</button><select class="wb-speed-select" id="wbPlaybackSpeed" title="播放倍速"><option value="0.25">0.25x</option><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="1.5">1.5x</option><option value="2">2x</option><option value="3">3x</option></select><span class="wb-frame-readout" id="wbFrameReadout">帧 0 / '+totalFrames+'</span>';
+      controlsBar.appendChild(stepWrap);
+      frameReadout=stepWrap.querySelector('#wbFrameReadout');
+      stepWrap.querySelectorAll('[data-step]').forEach(btn=>btn.onclick=()=>stepFrames(Number(btn.dataset.step)));
+      const speedSel=stepWrap.querySelector('#wbPlaybackSpeed');
+      if(speedSel)speedSel.onchange=()=>{const rate=Number(speedSel.value)||1;videos.forEach(video=>{try{video.playbackRate=rate}catch{}})};
+    }
+
+    const labelMeta={success:{text:'成功',key:'S'},fail:{text:'失败',key:'F'},intermediate:{text:'中间态',key:'N'},tail:{text:'尾部',key:'T'},discard:{text:'丢弃',key:'X'}};
+    let segments=(Array.isArray(trajectory.temporalSegments)?trajectory.temporalSegments:[]).map(seg=>({...seg}));
+    let selectedSegIdx=segments.length?0:-1;
+    let draftIn=null,draftOut=null,dirty=false;
+    let currentTier=trajectory.qualityTier||null;
+    dialog._workbenchSegments=segments;
+
+    const orderedList=(document.getElementById('episodeRows')?getFilteredEpisodes():getEpisodes());
+    const currentIdx=orderedList.findIndex(item=>item.id===ep.id);
+    const prevEp=currentIdx>0?orderedList[currentIdx-1]:null;
+    const nextEp=currentIdx>=0&&currentIdx<orderedList.length-1?orderedList[currentIdx+1]:null;
+
+    const panel=document.createElement('section');panel.id='episodeWorkbenchPanel';panel.className='wb-panel';
+    panel.innerHTML=`
+      <div class="wb-head">
+        <div class="wb-head-title">
+          <span>键盘优先质检与多轨切分工作台</span>
+          <span id="wbCurrentTierBadge"></span>
+          <span id="wbDirtyFlag" style="font-size:11px;color:#fbbf24" hidden>● 未保存</span>
+        </div>
+        <div class="wb-tier-actions">
+          <button type="button" class="wb-btn" id="wbTierS" title="标为精选通过 S (Shift+P)">通过 S（精选） <kbd>Shift+P</kbd></button>
+          <button type="button" class="wb-btn" id="wbTierA" title="标为普通通过 A (P)">通过 A <kbd>P</kbd></button>
+          <button type="button" class="wb-btn" id="wbTierFail" title="标为不通过 (Shift+X)">不通过 <kbd>Shift+X</kbd></button>
+          <button type="button" class="wb-btn" id="wbTierClear" title="清除人工评级">清除</button>
+          <button type="button" class="wb-btn" id="wbPrevEp"${prevEp?'':' disabled'}>上一条</button>
+          <button type="button" class="wb-btn primary" id="wbNextEp"${nextEp?'':' disabled'} title="保存并进入下一条 Episode (Enter)">保存并下一条 <kbd>Enter</kbd></button>
+        </div>
+      </div>
+      <div class="wb-timeline-wrap">
+        <div class="wb-timeline-bar" id="wbTimelineBar" title="点击跳转帧；使用 I / O 设起止点并分段">
+          <div class="wb-draft-range" id="wbDraftRange" hidden></div>
+          <div class="wb-playhead" id="wbPlayhead" style="left:0%"></div>
+        </div>
+        <div class="wb-seg-actions">
+          <button type="button" class="wb-btn" id="wbMarkIn">设起点 <kbd>I</kbd></button>
+          <button type="button" class="wb-btn" id="wbMarkOut">设终点 <kbd>O</kbd></button>
+          <button type="button" class="wb-btn" id="wbAddSeg">新建分段</button>
+          <button type="button" class="wb-btn" data-seg-label="success">成功 <kbd>S</kbd></button>
+          <button type="button" class="wb-btn" data-seg-label="fail">失败 <kbd>F</kbd></button>
+          <button type="button" class="wb-btn" data-seg-label="intermediate">中间态 <kbd>N</kbd></button>
+          <button type="button" class="wb-btn" data-seg-label="tail">尾部 <kbd>T</kbd></button>
+          <button type="button" class="wb-btn" data-seg-label="discard">丢弃 <kbd>X</kbd></button>
+          <button type="button" class="wb-btn" id="wbDelSeg">删选中</button>
+          <button type="button" class="wb-btn" id="wbAutoSegDry" title="CPU 运动学自动预标试跑（不落盘，仅在时间轴预览）">CPU 预标试跑</button>
+          <button type="button" class="wb-btn primary" id="wbSaveSegs">保存分段 <kbd>Ctrl+S</kbd></button>
+        </div>
+        <div class="wb-seg-list" id="wbSegList"></div>
+      </div>
+      <div class="wb-shortcuts" id="wbShortcutBar">
+        <span><kbd>Space</kbd> 播放/暂停</span>
+        <span><kbd>A</kbd>/<kbd>D</kbd> ±1帧</span>
+        <span><kbd>Shift+A/D</kbd> ±5帧</span>
+        <span><kbd>I</kbd>/<kbd>O</kbd> 设起止</span>
+        <span><kbd>Q</kbd>/<kbd>E</kbd> 切段</span>
+        <span><kbd>S</kbd>/<kbd>F</kbd>/<kbd>N</kbd>/<kbd>T</kbd>/<kbd>X</kbd> 标类型</span>
+        <span><kbd>P</kbd>/<kbd>Shift+P</kbd> 定级 A/S</span>
+        <span><kbd>Ctrl+S</kbd> 保存</span>
+        <span><kbd>Enter</kbd> 下一条</span>
+      </div>`;
+    const detail=dialog.querySelector('.detail-grid');
+    if(detail?.parentNode)detail.parentNode.insertBefore(panel,detail);else return;
+
+    const timelineBar=panel.querySelector('#wbTimelineBar'),draftEl=panel.querySelector('#wbDraftRange'),playheadEl=panel.querySelector('#wbPlayhead'),segListEl=panel.querySelector('#wbSegList'),tierBadgeEl=panel.querySelector('#wbCurrentTierBadge'),dirtyEl=panel.querySelector('#wbDirtyFlag');
+
+    const updateTierUi=()=>{
+      tierBadgeEl.innerHTML=m(qualityTierBadge(currentTier));
+      panel.querySelector('#wbTierS').classList.toggle('active-s',currentTier==='S');
+      panel.querySelector('#wbTierA').classList.toggle('active-a',currentTier==='A');
+      panel.querySelector('#wbTierFail').classList.toggle('active-fail',currentTier==='fail');
+    };
+    const updatePlayhead=()=>{
+      const f=getCurrentFrame();
+      const pct=Math.max(0,Math.min(100,(f/Math.max(1,totalFrames-1))*100));
+      if(playheadEl)playheadEl.style.left=`${pct}%`;
+      if(frameReadout)frameReadout.textContent=`帧 ${f} / ${totalFrames}`;
+    };
+    const renderTimeline=()=>{
+      timelineBar.querySelectorAll('.wb-seg-block').forEach(node=>node.remove());
+      segments.forEach((seg,idx)=>{
+        const left=(Math.max(0,seg.startFrame)/Math.max(1,totalFrames))*100;
+        const width=Math.max(1.5,((Math.max(seg.startFrame,seg.endFrame)-seg.startFrame+1)/Math.max(1,totalFrames))*100);
+        const block=document.createElement('div');
+        block.className=`wb-seg-block label-${seg.label}${idx===selectedSegIdx?' selected':''}`;
+        block.style.left=`${Math.min(98.5,left)}%`;
+        block.style.width=`${Math.min(100-left,width)}%`;
+        block.textContent=`${labelMeta[seg.label]?.text||seg.label} ${seg.startFrame}-${seg.endFrame}`;
+        block.onclick=event=>{event.stopPropagation();selectedSegIdx=idx;renderTimeline();seekToFrame(seg.startFrame)};
+        timelineBar.insertBefore(block,draftEl);
+      });
+      if(draftIn!=null||draftOut!=null){
+        const lo=draftIn!=null&&draftOut!=null?Math.min(draftIn,draftOut):(draftIn??draftOut);
+        const hi=draftIn!=null&&draftOut!=null?Math.max(draftIn,draftOut):lo;
+        const left=(lo/Math.max(1,totalFrames))*100;
+        const width=Math.max(1.5,((hi-lo+1)/Math.max(1,totalFrames))*100);
+        draftEl.hidden=false;draftEl.style.left=`${left}%`;draftEl.style.width=`${Math.min(100-left,width)}%`;
+      }else draftEl.hidden=true;
+      segListEl.innerHTML=segments.length?segments.map((seg,idx)=>`<button type="button" class="wb-seg-chip${idx===selectedSegIdx?' selected':''}" data-seg-idx="${idx}"><i class="wb-seg-dot label-${seg.label}"></i>#${idx+1} ${labelMeta[seg.label]?.text||seg.label} (${seg.startFrame}–${seg.endFrame})</button>`).join(''):'<span style="font-size:11px;color:#94a3b8">尚未划分片段：播放到目标帧按 I 设起点、O 设终点即可自动创建片段</span>';
+      segListEl.querySelectorAll('[data-seg-idx]').forEach(btn=>btn.onclick=()=>{selectedSegIdx=Number(btn.dataset.segIdx);renderTimeline();seekToFrame(segments[selectedSegIdx]?.startFrame||0)});
+      if(dirtyEl)dirtyEl.hidden=!dirty;
+      dialog._workbenchSegments=segments.map(seg=>({...seg,skill:labelMeta[seg.label]?.text||seg.label}));
+      dialog._redrawEpisodeSignals?.();
+    };
+    const commitDraftIfComplete=()=>{
+      if(draftIn!=null&&draftOut!=null){
+        const lo=Math.min(draftIn,draftOut),hi=Math.max(draftIn,draftOut);
+        segments.push({id:`SEG-${Date.now().toString(36)}`,startFrame:lo,endFrame:hi,label:'success',note:''});
+        segments.sort((a,b)=>a.startFrame-b.startFrame||a.endFrame-b.endFrame);
+        selectedSegIdx=segments.findIndex(s=>s.startFrame===lo&&s.endFrame===hi);
+        draftIn=null;draftOut=null;dirty=true;
+        renderTimeline();
+      }
+    };
+    const setTier=async tier=>{
+      try{
+        const resp=await rawFetch(`/api/episodes/${encodeURIComponent(ep.assetId)}/qc-tier`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tier})}),data=await resp.json();
+        if(!resp.ok||data.ok!==true)throw new Error(data.error||'设置评级失败');
+        currentTier=data.qualityTier||null;
+        saveAssets(getAssets().map(asset=>asset.id===ep.assetId?{...asset,qualityTier:currentTier,qualityTierAt:data.qualityTierAt,qualityTierBy:data.qualityTierBy}:asset));
+        updateTierUi();
+        if(document.getElementById('episodeRows'))renderEpisodeRows();
+        showToast(currentTier?`已将 ${ep.id} 定级为 ${currentTier==='fail'?'不通过':`通过 ${currentTier}`}`:'已清除人工评级');
+      }catch(error){showToast(error.message)}
+    };
+    const saveSegments=async(silent=false)=>{
+      try{
+        const resp=await rawFetch(`/api/episodes/${encodeURIComponent(ep.assetId)}/segments`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({segments})}),data=await resp.json();
+        if(!resp.ok||data.ok!==true)throw new Error(data.error||'保存分段失败');
+        segments=data.segments||[];dirty=false;
+        saveAssets(getAssets().map(asset=>asset.id===ep.assetId?{...asset,temporalSegments:segments}:asset));
+        renderTimeline();
+        if(document.getElementById('episodeRows'))renderEpisodeRows();
+        if(!silent)showToast(`已保存 ${segments.length} 个时间轴分段`);
+        return true;
+      }catch(error){showToast(error.message);return false}
+    };
+    const applyLabel=label=>{
+      if(selectedSegIdx<0||!segments[selectedSegIdx]){
+        const f=getCurrentFrame();
+        segments.push({id:`SEG-${Date.now().toString(36)}`,startFrame:f,endFrame:Math.min(totalFrames-1,f+Math.max(1,Math.round(fps*2))),label,note:''});
+        segments.sort((a,b)=>a.startFrame-b.startFrame);
+        selectedSegIdx=segments.findIndex(s=>s.startFrame===f&&s.label===label);
+      }else{
+        segments[selectedSegIdx].label=label;
+      }
+      dirty=true;renderTimeline();
+    };
+    const goNextEpisode=async()=>{
+      if(dirty){const ok=await saveSegments(true);if(!ok)return}
+      if(nextEp)openEpisode(nextEp.id);else showToast('已经是当前列表最后一条 Episode');
+    };
+
+    timelineBar.onclick=event=>{const rect=timelineBar.getBoundingClientRect(),ratio=Math.max(0,Math.min(1,(event.clientX-rect.left)/Math.max(1,rect.width)));seekToFrame(Math.round(ratio*(totalFrames-1)))};
+    panel.querySelector('#wbTierS').onclick=()=>setTier('S');
+    panel.querySelector('#wbTierA').onclick=()=>setTier('A');
+    panel.querySelector('#wbTierFail').onclick=()=>setTier('fail');
+    panel.querySelector('#wbTierClear').onclick=()=>setTier(null);
+    panel.querySelector('#wbPrevEp').onclick=()=>{if(prevEp)openEpisode(prevEp.id)};
+    panel.querySelector('#wbNextEp').onclick=goNextEpisode;
+    panel.querySelector('#wbMarkIn').onclick=()=>{draftIn=getCurrentFrame();commitDraftIfComplete();renderTimeline()};
+    panel.querySelector('#wbMarkOut').onclick=()=>{draftOut=getCurrentFrame();commitDraftIfComplete();renderTimeline()};
+    panel.querySelector('#wbAddSeg').onclick=()=>{const f=getCurrentFrame();segments.push({id:`SEG-${Date.now().toString(36)}`,startFrame:f,endFrame:Math.min(totalFrames-1,f+Math.max(1,Math.round(fps*2))),label:'success',note:''});segments.sort((a,b)=>a.startFrame-b.startFrame);selectedSegIdx=segments.findIndex(s=>s.startFrame===f);dirty=true;renderTimeline()};
+    panel.querySelectorAll('[data-seg-label]').forEach(btn=>btn.onclick=()=>applyLabel(btn.dataset.segLabel));
+    panel.querySelector('#wbDelSeg').onclick=()=>{if(selectedSegIdx>=0&&segments[selectedSegIdx]){segments.splice(selectedSegIdx,1);selectedSegIdx=Math.min(selectedSegIdx,segments.length-1);dirty=true;renderTimeline()}};
+    panel.querySelector('#wbAutoSegDry')?.addEventListener('click',async event=>{
+      const btn=event.currentTarget;btn.disabled=true;btn.textContent='预标计算中…';
+      try{
+        const resp=await rawFetch(`/api/episodes/${encodeURIComponent(ep.assetId)}/auto-segment`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({dryRun:true})}),data=await resp.json();
+        if(!resp.ok||data.ok!==true)throw new Error(data.error||'CPU 自动预标失败');
+        segments=(data.segments||[]).map(s=>({...s}));selectedSegIdx=segments.length?0:-1;dirty=true;renderTimeline();
+        showToast(`CPU 运动学预标试跑完成：建议 ${segments.length} 个分段（尚未落盘，按 Ctrl+S 保存）`);
+      }catch(error){showToast(error.message)}finally{btn.disabled=false;btn.textContent='CPU 预标试跑'}
+    });
+    panel.querySelector('#wbSaveSegs').onclick=()=>saveSegments(false);
+    if(master)master.addEventListener('timeupdate',updatePlayhead);
+
+    activeEpisodeKeydownHandler=event=>{
+      if(!dialog.classList.contains('show'))return;
+      const tag=String(document.activeElement?.tagName||'').toUpperCase();
+      if(['INPUT','TEXTAREA','SELECT'].includes(tag)||document.activeElement?.isContentEditable)return;
+      const key=event.key;
+      if((event.ctrlKey||event.metaKey)&&key.toLowerCase()==='s'){event.preventDefault();saveSegments(false);return}
+      if(event.ctrlKey||event.metaKey||event.altKey)return;
+      if(key==='Escape'){dialog.classList.remove('show');cleanupEpisodeKeydown();return}
+      if(key===' '){event.preventDefault();dialog.querySelector('#episodePreviewToggle')?.click();return}
+      if(key==='a'||key==='A'||key==='ArrowLeft'){event.preventDefault();stepFrames(event.shiftKey?-5:-1);return}
+      if(key==='d'||key==='D'||key==='ArrowRight'){event.preventDefault();stepFrames(event.shiftKey?5:1);return}
+      if(key==='i'||key==='I'){event.preventDefault();draftIn=getCurrentFrame();commitDraftIfComplete();renderTimeline();return}
+      if(key==='o'||key==='O'){event.preventDefault();draftOut=getCurrentFrame();commitDraftIfComplete();renderTimeline();return}
+      if(key==='q'||key==='Q'){event.preventDefault();if(segments.length){selectedSegIdx=(selectedSegIdx<=0?segments.length-1:selectedSegIdx-1);renderTimeline();seekToFrame(segments[selectedSegIdx].startFrame)}return}
+      if(key==='e'||key==='E'){event.preventDefault();if(segments.length){selectedSegIdx=(selectedSegIdx+1)%segments.length;renderTimeline();seekToFrame(segments[selectedSegIdx].startFrame)}return}
+      if(key==='s'){event.preventDefault();applyLabel('success');return}
+      if(key==='f'||key==='F'){event.preventDefault();applyLabel('fail');return}
+      if(key==='n'||key==='N'){event.preventDefault();applyLabel('intermediate');return}
+      if(key==='t'||key==='T'){event.preventDefault();applyLabel('tail');return}
+      if(key==='x'){event.preventDefault();applyLabel('discard');return}
+      if(key==='X'&&event.shiftKey){event.preventDefault();setTier('fail');return}
+      if(key==='p'&&!event.shiftKey){event.preventDefault();setTier('A');return}
+      if(key==='P'&&event.shiftKey){event.preventDefault();setTier('S');return}
+      if(key==='Enter'){event.preventDefault();goNextEpisode();return}
+    };
+    window.addEventListener('keydown',activeEpisodeKeydownHandler);
+    updateTierUi();renderTimeline();updatePlayhead();
+  }
   function openEpisode(id){
     const ep=getEpisodes().find(item=>item.id===id);if(!ep)return;
     const assets=getAssets(),trajectory=assets.find(item=>item.id===ep.assetId),videos=episodeVideoSources(trajectory,ep.episodeIndex,assets),video=videos[0],previewState=episodePreviewStates.get(ep.assetId);
     if((isSequenceAsset(trajectory)||isUmiSessionAsset(trajectory))&&!previewState){refreshEpisodePreviewStates(false).then(()=>{if(episodePreviewStates.has(ep.assetId))openEpisode(id)});return}
     const annotations=extRead('embodiedAnnotations',[]),annotation=annotations.find(item=>item.assetId===ep.assetId),issues=extRead('embodiedIssues',[]).filter(item=>item.assetId===ep.assetId&&item.status!=='已关闭'),media=episodePreviewMarkup(ep,trajectory,videos);
-    const dialog=document.getElementById('episodeDialog');dialog.innerHTML=m(`[div class="search-box" style="width:min(1120px,calc(100vw - 30px))"][div class="popover-head"][span]${escapeHtml(ep.id)} · ${escapeHtml(ep.duration)}${videos.length?` · ${videos.length} 路视角`:''}[/span][button class="close" data-close-dialog][i data-lucide="x"][/i][/button][/div][div style="padding:17px;max-height:82vh;overflow:auto"]${media}[div class="detail-grid" style="margin-top:16px"][div class="detail-card"][span]轨迹 / 源目录[/span][b]${escapeHtml(trajectory?.relativePath||trajectory?.sourceDirectory||'--')}[/b][/div][div class="detail-card"][span]预览来源[/span][b]${trajectory?.serverFile?.mode==='external-hdf5-sequence'?'HDF5 四路 RGB':trajectory?.serverFile?.mode==='external-umi-session'?'UMI RGB 原始视频':videos.length?`${videos.length} 路原始视频 · 多视角同步`:'原始视频文件'}[/b][/div][div class="detail-card"][span]帧数 / 时长[/span][b]${escapeHtml(ep.frames)} · ${escapeHtml(ep.duration)}[/b][/div][div class="detail-card"][span]质检状态[/span][b]${escapeHtml(ep.status)}</b>[/div][div class="detail-card"][span]标注状态[/span][b]${escapeHtml(annotation?.status||'未生成')}[/b][/div][div class="detail-card"][span]未关闭问题[/span][b]${issues.length}[/b][/div][/div][/div][div class="modal-foot"][button class="btn" data-episode-export]导出明细[/button]${isSequenceAsset(trajectory)&&previewState?.status==='ready'?'[button class="btn" id="episodePreviewCleanup"]清理预览缓存[/button]':''}[button class="btn primary" data-episode-annotation]前往标注[/button][/div][/div]`);dialog.classList.add('show');lucide.createIcons();
-    dialog.querySelector('[data-close-dialog]').onclick=()=>dialog.classList.remove('show');dialog.querySelector('[data-episode-export]').onclick=()=>downloadJson(`${ep.id.replace(/[^a-z0-9_-]/gi,'_')}.json`,{episode:ep,trajectory:trajectory?.relativePath||null,preview:previewState?.preview||null,videos:videos.map(item=>item.relativePath||item.name),annotation:annotation||null,openIssues:issues});dialog.querySelector('[data-episode-annotation]').onclick=()=>{dialog.classList.remove('show');activeAnnotationId=annotation?.id||'';navigate('annotation',document.querySelector('.nav button[data-page="annotation"]'))};
+    const dialog=document.getElementById('episodeDialog');dialog.innerHTML=m(`[div class="search-box" style="width:min(1120px,calc(100vw - 30px))"][div class="popover-head"][span]${escapeHtml(ep.id)} · ${escapeHtml(ep.duration)}${videos.length?` · ${videos.length} 路视角`:''}[/span][button class="close" data-close-dialog][i data-lucide="x"][/i][/button][/div][div style="padding:17px;max-height:82vh;overflow:auto"]${media}[div class="detail-grid" style="margin-top:16px"][div class="detail-card"][span]轨迹 / 源目录[/span][b]${escapeHtml(trajectory?.relativePath||trajectory?.sourceDirectory||'--')}[/b][/div][div class="detail-card"][span]预览来源[/span][b]${trajectory?.serverFile?.mode==='external-hdf5-sequence'?'HDF5 四路 RGB':trajectory?.serverFile?.mode==='external-umi-session'?'UMI RGB 原始视频':videos.length?`${videos.length} 路原始视频 · 多视角同步`:'原始视频文件'}[/b][/div][div class="detail-card"][span]帧数 / 时长[/span][b]${escapeHtml(ep.frames)} · ${escapeHtml(ep.duration)}[/b][/div][div class="detail-card"][span]质检状态[/span][b]${escapeHtml(ep.status)}[/b][/div][div class="detail-card"][span]标注状态[/span][b]${escapeHtml(annotation?.status||'未生成')}[/b][/div][div class="detail-card"][span]未关闭问题[/span][b]${issues.length}[/b][/div][/div][/div][div class="modal-foot"][button class="btn" data-episode-export]导出明细[/button]${isSequenceAsset(trajectory)&&previewState?.status==='ready'?'[button class="btn" id="episodePreviewCleanup"]清理预览缓存[/button]':''}[button class="btn primary" data-episode-annotation]前往标注[/button][/div][/div]`);dialog.classList.add('show');lucide.createIcons();
+    const closeEpisodeDialog=()=>{cleanupEpisodeKeydown();dialog.classList.remove('show')};
+    dialog.onclick=event=>{if(event.target===dialog)closeEpisodeDialog()};
+    dialog.querySelector('[data-close-dialog]').onclick=closeEpisodeDialog;dialog.querySelector('[data-episode-export]').onclick=()=>downloadJson(`${ep.id.replace(/[^a-z0-9_-]/gi,'_')}.json`,{episode:ep,trajectory:trajectory?.relativePath||null,preview:previewState?.preview||null,videos:videos.map(item=>item.relativePath||item.name),annotation:annotation||null,openIssues:issues});dialog.querySelector('[data-episode-annotation]').onclick=()=>{closeEpisodeDialog();activeAnnotationId=annotation?.id||'';navigate('annotation',document.querySelector('.nav button[data-page="annotation"]'))};
     dialog.querySelector('#episodePreviewGenerate')?.addEventListener('click',()=>{const button=dialog.querySelector('#episodePreviewGenerate');button.disabled=true;requestEpisodePreview(ep.assetId,true)});
-    dialog.querySelector('#episodePreviewCleanup')?.addEventListener('click',async event=>{event.currentTarget.disabled=true;try{const response=await rawFetch(`/api/episodes/${encodeURIComponent(ep.assetId)}/preview`,{method:'DELETE'}),data=await response.json();if(!response.ok)throw new Error(data.error||'清理预览失败');episodePreviewStates.delete(ep.assetId);dialog.classList.remove('show');renderEpisodeRows();showToast('预览缓存已清理')}catch(error){showToast(error.message);event.currentTarget.disabled=false}});
-    bindEpisodePreviewControls(dialog,ep);bindEpisodePhysicsAndRefinery(dialog,ep,trajectory);if(isSequenceAsset(trajectory)||isUmiSessionAsset(trajectory))bindEpisodeSignals(dialog,ep,trajectory);
+    dialog.querySelector('#episodePreviewCleanup')?.addEventListener('click',async event=>{event.currentTarget.disabled=true;try{const response=await rawFetch(`/api/episodes/${encodeURIComponent(ep.assetId)}/preview`,{method:'DELETE'}),data=await response.json();if(!response.ok)throw new Error(data.error||'清理预览失败');episodePreviewStates.delete(ep.assetId);closeEpisodeDialog();renderEpisodeRows();showToast('预览缓存已清理')}catch(error){showToast(error.message);event.currentTarget.disabled=false}});
+    bindEpisodePreviewControls(dialog,ep);bindEpisodeWorkbench(dialog,ep,trajectory);bindEpisodePhysicsAndRefinery(dialog,ep,trajectory);if(isSequenceAsset(trajectory)||isUmiSessionAsset(trajectory))bindEpisodeSignals(dialog,ep,trajectory);
   }
   function annotationMissingFields(item){
     const missing=[];
@@ -1119,7 +1437,26 @@
     const jobs=extRead('embodiedExports',[]),snapshot=qualityHealthSnapshot(),packages=packageHealthRows(snapshot),acceptedRows=packages.filter(item=>item.status==='已验收'&&item.ready);
     if(!activeExportBundleId||!acceptedRows.some(item=>item.id===activeExportBundleId))activeExportBundleId=acceptedRows[0]?.id||'';
     const selected=acceptedRows.find(item=>item.id===activeExportBundleId)||null,issues=snapshot.openIssues,blocked=new Set(issues.filter(item=>item.status!=='已关闭').map(item=>item.assetId)),batchAssets=selected?.files||[],eligible=batchAssets.filter(item=>item.serverFile&&item.status==='已通过'&&!blocked.has(item.id)),episodeCount=logicalEpisodeCount(eligible),existing=exportJobForBundle(jobs,selected?.id),batchOptions=acceptedRows.length?acceptedRows.map(item=>`<option value="${escapeHtml(item.id)}"${item.id===activeExportBundleId?' selected':''}>${escapeHtml(item.name)} · ${item.episodeCount} 条数据 / ${item.files.length} 个文件</option>`).join(''):'<option value="">暂无可交付批次</option>';
-    return `<div class="ext-grid"><section class="panel"><div class="panel-head"><div><div class="panel-title">格式转换与交付</div><div class="panel-sub">V6 · LeRobot v3.0 训练交付，同时保留 MCAP 和 Zarr 交换格式</div></div></div><div class="ext-form"><label for="exportBatch">生产批次</label><select class="select" id="exportBatch" style="width:100%">${batchOptions}</select><label for="exportName">交付包名称</label><input class="input" style="width:100%" id="exportName" value="Embodied-Quality-Release" /><label for="deliveryFormat">目标格式</label><select class="select" id="deliveryFormat" style="width:100%"><option value="lerobot">LeRobot v3.0 · 训练交付</option><option value="mcap">MCAP · JSON 轨迹 + 原视频</option><option value="zarr">Zarr v2 · 列数组 + 原视频</option></select><p id="deliveryFormatNote"></p><p>${selected?`${episodeCountLabel(selected)} · ${existing?"已有基础交付记录，可追加格式":"验收已通过"}`:"请先完成批次验收"}</p><p id="deliveryProgress" role="status" aria-live="polite"></p><div class="modal-foot" style="padding:16px 0 0"><button class="btn primary" id="createExport"${selected?"":" disabled"}>转换并打包</button></div></div></section><section class="panel"><div class="panel-head"><div><div class="panel-title">交付门禁</div><div class="panel-sub">原文件、质检、任务指令和批次验收全部满足后转换</div></div></div><div class="check-list">${gateMarkup("已存原文件",batchAssets.filter(item=>item.serverFile).length,batchAssets.length,"hard-drive")}${gateMarkup("质检通过",batchAssets.filter(item=>item.serverFile&&item.status==="已通过"&&!blocked.has(item.id)).length,batchAssets.length,"shield-check")}${gateMarkup("可交付数据",episodeCount,selected?.episodeCount||0,"package-check")}</div></section></div><section class="panel" style="margin-top:17px"><div class="panel-head"><div><div class="panel-title">多格式交付记录</div><div class="panel-sub">同一批次一份记录，每种格式保留独立产物、校验证据和 SHA-256</div></div><button class="btn" id="exportManifest"><i data-lucide="file-down"></i>导出记录 CSV</button></div><div class="table-scroll"><table class="module-table"><thead><tr><th>编号</th><th>批次 / 名称</th><th>数据条数</th><th>文件数</th><th>创建时间</th><th>格式 / 校验</th><th>下载</th></tr></thead><tbody>${jobs.length?jobs.map(exportRow).join(""):'<tr><td colspan="7"><div class="empty-inline">尚无交付记录</div></td></tr>'}</tbody></table></div></section>`;
+    const allPackagesOptions=packages.length?packages.map(item=>`<option value="${escapeHtml(item.id)}"${item.id===(activeExportBundleId||packages[0]?.id)?' selected':''}>${escapeHtml(item.name)} · ${escapeHtml(item.status)}</option>`).join(''):'<option value="">暂无批次</option>';
+    return `<div class="ext-grid"><section class="panel"><div class="panel-head"><div><div class="panel-title">格式转换与交付</div><div class="panel-sub">V6 · LeRobot v3.0 训练交付，同时保留 MCAP 和 Zarr 交换格式</div></div></div><div class="ext-form"><label for="exportBatch">生产批次</label><select class="select" id="exportBatch" style="width:100%">${batchOptions}</select><label for="exportName">交付包名称</label><input class="input" style="width:100%" id="exportName" value="Embodied-Quality-Release" /><label for="deliveryFormat">目标格式</label><select class="select" id="deliveryFormat" style="width:100%"><option value="lerobot">LeRobot v3.0 · 训练交付</option><option value="mcap">MCAP · JSON 轨迹 + 原视频</option><option value="zarr">Zarr v2 · 列数组 + 原视频</option></select><p id="deliveryFormatNote"></p><p>${selected?`${episodeCountLabel(selected)} · ${existing?"已有基础交付记录，可追加格式":"验收已通过"}`:"请先完成批次验收"}</p><p id="deliveryProgress" role="status" aria-live="polite"></p><div class="modal-foot" style="padding:16px 0 0"><button class="btn primary" id="createExport"${selected?"":" disabled"}>转换并打包</button></div></div></section><section class="panel"><div class="panel-head"><div><div class="panel-title">交付门禁</div><div class="panel-sub">原文件、质检、任务指令和批次验收全部满足后转换</div></div></div><div class="check-list">${gateMarkup("已存原文件",batchAssets.filter(item=>item.serverFile).length,batchAssets.length,"hard-drive")}${gateMarkup("质检通过",batchAssets.filter(item=>item.serverFile&&item.status==="已通过"&&!blocked.has(item.id)).length,batchAssets.length,"shield-check")}${gateMarkup("可交付数据",episodeCount,selected?.episodeCount||0,"package-check")}</div></section></div>
+    <section class="p23-card" id="conversionProfilePanel">
+      <div class="p23-head"><div><h3>参数化转换发布方案与发布前预检（Preflight）</h3><small>支持 S/A 质量分层筛选、按时间轴片段切分、尾部处理策略与发布前一键预检（支持任意批次演练）</small></div><div class="row-actions"><button class="btn" id="preflightSaveProfile" type="button">保存为新方案</button><button class="btn primary" id="preflightRunBtn" type="button"${packages.length?'':' disabled'}>预检所选批次</button></div></div>
+      <div class="p23-row-form">
+        <div class="field"><label>预检批次</label><select class="select" id="preflightBundleSelect">${allPackagesOptions}</select></div>
+        <div class="field"><label>发布方案预设</label><select class="select" id="preflightProfileSelect"><option value="PROF-SA-STRICT">加载方案中…</option></select></div>
+        <div class="field"><label>质检策略</label><select class="select" id="preflightQcPolicy"><option value="all_passed">整批完成质检</option><option value="passed_only">仅取当前已通过</option><option value="skip_qc">免质检演练</option></select></div>
+        <div class="field"><label>片段输出模式</label><select class="select" id="preflightSegMode"><option value="full">原始整条 Episode</option><option value="bounds_only">按有效边界裁剪</option><option value="split_segments">按片段拆分训练子条</option></select></div>
+        <div class="field"><label>尾部片段处理</label><select class="select" id="preflightTailPolicy"><option value="keep">保留尾部</option><option value="inherit">并入前一段</option><option value="discard">丢弃尾部</option></select></div>
+      </div>
+      <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px">
+        <label><input type="checkbox" name="preflightTier" value="S" checked /> 纳入 S 精选</label>
+        <label><input type="checkbox" name="preflightTier" value="A" checked /> 纳入 A 普通</label>
+        <label><input type="checkbox" name="preflightTier" value="ungraded" checked /> 纳入未定级</label>
+        <label><input type="checkbox" name="preflightTier" value="fail" /> 包含不通过</label>
+      </div>
+      <div id="preflightResultBox" class="ops-note" style="margin:0">选择方案参数后点击“预检所选批次”，实时计算入围条数、输出帧数、阻断项与目标交付路径。</div>
+    </section>
+    <section class="panel" style="margin-top:17px"><div class="panel-head"><div><div class="panel-title">多格式交付记录</div><div class="panel-sub">同一批次一份记录，每种格式保留独立产物、校验证据和 SHA-256</div></div><button class="btn" id="exportManifest"><i data-lucide="file-down"></i>导出记录 CSV</button></div><div class="table-scroll"><table class="module-table"><thead><tr><th>编号</th><th>批次 / 名称</th><th>数据条数</th><th>文件数</th><th>创建时间</th><th>格式 / 校验</th><th>下载</th></tr></thead><tbody>${jobs.length?jobs.map(exportRow).join(""):'<tr><td colspan="7"><div class="empty-inline">尚无交付记录</div></td></tr>'}</tbody></table></div></section>`;
   }
   function exportRow(job){
     const outputs=Object.entries(job.conversions||{}).filter(([,output])=>output.ok&&output.current!==false&&output.independentVerification?.ok);
@@ -1148,6 +1485,66 @@
       }catch(error){progress.textContent=error.message;showToast(error.message)}finally{button.disabled=false;selector.disabled=false;button.removeAttribute('aria-busy')}
     };
     const exportManifest=document.getElementById('exportManifest');if(exportManifest)exportManifest.onclick=()=>downloadCsv('export-jobs.csv',extRead('embodiedExports',[]));
+    const profSelect=document.getElementById('preflightProfileSelect'),pfBtn=document.getElementById('preflightRunBtn'),pfSave=document.getElementById('preflightSaveProfile'),pfResult=document.getElementById('preflightResultBox');
+    let loadedProfiles=[];
+    const applyProfileToForm=prof=>{
+      if(!prof)return;
+      const setVal=(id,v)=>{const el=document.getElementById(id);if(el)el.value=v};
+      setVal('preflightQcPolicy',prof.qcPolicy||'all_passed');
+      setVal('preflightSegMode',prof.segmentMode||'full');
+      setVal('preflightTailPolicy',prof.tailPolicy||'keep');
+      const set=new Set(prof.qualityTiers||['S','A','ungraded']);
+      document.querySelectorAll('input[name="preflightTier"]').forEach(box=>{box.checked=set.has(box.value)});
+    };
+    const readInlineProfile=nameFallback=>{
+      const tiers=[...document.querySelectorAll('input[name="preflightTier"]:checked')].map(b=>b.value);
+      return {
+        name:nameFallback||'当前自定义方案',
+        qcPolicy:document.getElementById('preflightQcPolicy')?.value||'all_passed',
+        qualityTiers:tiers.length?tiers:['S','A'],
+        segmentMode:document.getElementById('preflightSegMode')?.value||'full',
+        keepLabels:['success','intermediate','tail'],
+        tailPolicy:document.getElementById('preflightTailPolicy')?.value||'keep',
+        includeFailed:tiers.includes('fail'),
+        targetFormat:'LeRobot v3.0',
+      };
+    };
+    if(profSelect){
+      rawFetch('/api/conversion-profiles',{cache:'no-store'}).then(r=>r.json()).then(d=>{
+        loadedProfiles=d?.profiles||[];
+        profSelect.innerHTML=loadedProfiles.map(p=>`<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('');
+        if(loadedProfiles[0])applyProfileToForm(loadedProfiles[0]);
+      }).catch(()=>{});
+      profSelect.onchange=()=>applyProfileToForm(loadedProfiles.find(p=>p.id===profSelect.value));
+    }
+    if(pfSave){
+      pfSave.onclick=async()=>{
+        const name=prompt('输入新转换发布方案名称：','自定义发布方案');if(!name||!name.trim())return;
+        pfSave.disabled=true;
+        try{
+          const resp=await rawFetch('/api/conversion-profiles',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(readInlineProfile(name.trim()))}),data=await resp.json();
+          if(!resp.ok||data.ok!==true)throw new Error(data.error||'方案保存失败');
+          loadedProfiles=data.profiles||[];
+          if(profSelect){profSelect.innerHTML=loadedProfiles.map(p=>`<option value="${escapeHtml(p.id)}"${p.id===data.profile.id?' selected':''}>${escapeHtml(p.name)}</option>`).join('')}
+          showToast(`方案「${data.profile.name}」已保存`);
+        }catch(error){showToast(error.message)}finally{pfSave.disabled=false}
+      };
+    }
+    if(pfBtn){
+      pfBtn.onclick=async()=>{
+        const bundleId=document.getElementById('preflightBundleSelect')?.value;if(!bundleId)return;
+        pfBtn.disabled=true;pfBtn.textContent='预检中…';
+        try{
+          const resp=await rawFetch(`/api/bundles/${encodeURIComponent(bundleId)}/preflight`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({profile:readInlineProfile(profSelect?.selectedOptions?.[0]?.textContent||'发布预检')})}),data=await resp.json();
+          if(!resp.ok||data.ok!==true)throw new Error(data.error||'发布预检失败');
+          const s=data.summary||{};
+          const blocks=(data.blockers||[]).map(b=>`<div class="p23-alert critical">阻断：${escapeHtml(b)}</div>`).join('');
+          const warns=(data.warnings||[]).map(w=>`<div class="p23-alert">提示：${escapeHtml(w)}</div>`).join('');
+          pfResult.innerHTML=`<div class="p23-grid"><div class="p23-stat"><span>预检结论</span><b style="color:${data.ready?'#16a34a':'#dc2626'}">${data.ready?'可发布':'存在阻断'}</b></div><div class="p23-stat"><span>入围 / 排除 Episode</span><b>${s.eligibleEpisodes} / ${s.excludedEpisodes}</b></div><div class="p23-stat"><span>预计输出帧数</span><b>${s.estimatedOutputFrames} / ${s.totalFrames}</b></div><div class="p23-stat"><span>预计输出片段</span><b>${s.estimatedSegments}</b></div></div><div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap"><small>目标发布目录：<code>${escapeHtml(data.deliveryTargetPath||'')}</code></small><button class="btn" type="button" id="pfCopyDeliveryPath">复制发布路径</button></div>${blocks}${warns}`;
+          document.getElementById('pfCopyDeliveryPath')?.addEventListener('click',()=>{navigator.clipboard?.writeText(data.deliveryTargetPath||'').then(()=>showToast('已复制目标发布目录')).catch(()=>showToast(data.deliveryTargetPath||''))});
+        }catch(error){pfResult.textContent=error.message;showToast(error.message)}finally{pfBtn.disabled=false;pfBtn.textContent='预检所选批次'}
+      };
+    }
   }
   function episodeCountLabel(bundle){return `${Number(bundle.episodeCount||0)} 条 Episode / ${bundle.files.length} 个文件`}
   function legacyExportsTemplate(){
@@ -1213,10 +1610,40 @@
   function nodesTemplate(){const nodes=extRead('embodiedNodes',[]),onlineNodes=nodes.filter(node=>node.status==='在线'),online=onlineNodes.length,latencies=onlineNodes.map(node=>Number(node.latency)).filter(Number.isFinite),average=latencies.length?Math.round(latencies.reduce((sum,value)=>sum+value,0)/latencies.length):null,highDisk=nodes.filter(node=>Number(node.disk)>=85).length,queued=nodes.reduce((sum,node)=>sum+Number(node.queue||0),0);return m(`
     [div class="ext-kpis"][div class="ext-kpi"][span]在线节点[/span][b]${online} / ${nodes.length}[/b][small]5 分钟心跳窗口[/small][/div][div class="ext-kpi"][span]平均上行延迟[/span][b]${average==null?'--':average+' ms'}[/b][small]仅统计在线节点[/small][/div][div class="ext-kpi"][span]上传队列[/span][b]${queued}[/b][small]节点待上传对象数[/small][/div][div class="ext-kpi"][span]磁盘预警[/span][b]${highDisk}[/b][small]使用率达到 85%</small][/div][/div]
     [section class="panel"][div class="panel-head"][div][div class="panel-title"]登记采集节点[/div][div class="panel-sub"]节点上线状态只接受服务端心跳，不使用固定演示数据[/div][/div][/div][div class="ext-form"][div class="form-row"][div][label]节点编号[/label][input class="input" id="nodeId" style="width:100%" placeholder="例如：TELEOP-01" /][/div][div][label]数据类型[/label][select class="select" id="nodeType" style="width:100%"]${DATA_TYPES.map(type=>`[option]${type}[/option]`).join('')}[/select][/div][/div][div class="form-row"][div][label]部署位置[/label][input class="input" id="nodeSite" style="width:100%" placeholder="例如：上海实验室" /][/div][div][label]Agent 版本[/label][input class="input" id="nodeVersion" style="width:100%" placeholder="例如：2.4.0" /][/div][/div][label]本地容量（GB）[/label][input class="input" id="nodeCapacity" type="number" min="0" value="0" style="width:100%" /][div class="modal-foot" style="padding:14px 0 0"][button class="btn primary" id="nodeRegister"][i data-lucide="server-cog"][/i]登记节点[/button][/div][/div][/section]
-    [section class="panel" style="margin-top:17px"][div class="panel-head"][div][div class="panel-title"]节点运行状态[/div][div class="panel-sub"]最后心跳、延迟、磁盘和上传队列均来自服务端[/div][/div][button class="btn" id="diagnoseNodes"][i data-lucide="stethoscope"][/i]运行诊断[/button][/div][div class="node-grid"]${nodes.length?nodes.map(nodeCard).join(''):m('[div class="empty-inline" style="grid-column:1/-1;padding:48px"]尚未登记采集节点[/div]')}[/div][div class="ops-note" id="nodeDiagnosis"]等待运行诊断[/div][/section]`)}
+    [section class="panel" style="margin-top:17px"][div class="panel-head"][div][div class="panel-title"]节点运行状态[/div][div class="panel-sub"]最后心跳、延迟、磁盘和上传队列均来自服务端[/div][/div][button class="btn" id="diagnoseNodes"][i data-lucide="stethoscope"][/i]运行诊断[/button][/div][div class="node-grid"]${nodes.length?nodes.map(nodeCard).join(''):m('[div class="empty-inline" style="grid-column:1/-1;padding:48px"]尚未登记采集节点[/div]')}[/div][div class="ops-note" id="nodeDiagnosis"]等待运行诊断[/div][/section]
+    [section class="p23-card" id="robotRoutesPanel"][div class="p23-head"][div][h3]机台 SN 与采集目录路由锁定[/h3][small]绑定后锁定 SN 与 NAS/本地目录路由，防止录采中途改名导致队列和归属漂移；支持轮换配对令牌[/small][/div][/div][div class="p23-row-form"][div class="field"][label]机台 SN[/label][input class="input" id="rbtRouteSn" placeholder="例如：MARVIN-HZ-01" /][/div][div class="field"][label]基地/城市[/label][input class="input" id="rbtRouteCity" placeholder="例如：湖州基地" /][/div][div class="field"][label]机型[/label][select class="select" id="rbtRouteModel"][option value="marvin"]marvin (16轴)[/option][option value="rm75"]rm75 (16轴)[/option][option value="r1pro"]r1pro (20轴)[/option][option value="acone"]acone (14轴)[/option][option value="telebotw"]telebotw (22轴)[/option][option value="so101"]so101 (6轴)[/option][/select][/div][div class="field"][label]原始采集目录路由[/label][input class="input" id="rbtRouteDir" placeholder="例如：Z:\\embodied\\marvin_01" /][/div][button class="btn primary" id="rbtRouteSave" type="button"]登记并绑定路由[/button][/div][div class="table-scroll"][table class="module-table"][thead][tr][th]机台 SN / 基地[/th][th]机型[/th][th]采集目录路由[/th][th]令牌前缀[/th][th]锁定状态[/th][th]操作[/th][/tr][/thead][tbody id="robotRoutesBody"][tr][td colspan="6"][div class="empty-inline"]正在加载机台路由…[/div][/td][/tr][/tbody][/table][/div][/section]`)}
   function nodeCard(node){const heartbeat=node.lastHeartbeat?new Date(node.lastHeartbeat).toLocaleString('zh-CN',{hour12:false}):'从未上报';return m(`[article class="node-card"][div class="node-head"][div class="node-name"][i class="node-dot ${node.status==='在线'?'':'offline'}"][/i]${escapeHtml(node.id)}[/div]${typeBadge(node.type)}[/div][div class="node-meta"][span]延迟[b]${node.latency==null?'--':Number(node.latency)+' ms'}[/b][/span][span]磁盘[b]${node.disk==null?'--':Number(node.disk)+'%'}[/b][/span][span]队列[b]${Number(node.queue||0)}[/b][/span][/div][div class="node-foot"][span]${escapeHtml(node.site)} · Agent ${escapeHtml(node.agentVersion||'未上报')}[/span][span style="color:${node.status==='在线'?'var(--green)':'var(--red)'}"]${node.status} · ${heartbeat}[/span][/div][div class="node-actions"][button class="btn" data-node-token="${escapeHtml(node.id)}" title="轮换节点接入令牌"][i data-lucide="key-round"][/i]轮换凭证[/button][/div][/article]`)}
   function showNodeCredential(nodeId,token){document.getElementById('nodeCredentialTitle').textContent=`${nodeId} 接入凭证`;document.getElementById('nodeCredentialValue').textContent=token;document.getElementById('nodeCredentialDialog').classList.add('show');lucide.createIcons()}
-  function bindNodes(){const register=document.getElementById('nodeRegister');register.onclick=async()=>{const id=document.getElementById('nodeId').value.trim(),type=document.getElementById('nodeType').value,site=document.getElementById('nodeSite').value.trim(),agentVersion=document.getElementById('nodeVersion').value.trim(),capacityGb=Number(document.getElementById('nodeCapacity').value);if(!id||!site){showToast('请填写节点编号和部署位置');return}register.disabled=true;try{const response=await fetch('/api/nodes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,type,site,agentVersion,capacityGb,user:'林晓雯'})}),data=await response.json();if(!response.ok)throw new Error(data.error||'节点登记失败');extWrite('embodiedNodes',data.nodes||[]);moduleTemplates.nodes=nodesTemplate();showPage('nodes');refreshNotifications();if(data.agentToken)showNodeCredential(data.node.id,data.agentToken);else showToast(`节点 ${data.node.id} 已更新`)}catch(error){showToast(error.message)}finally{register.disabled=false}};document.getElementById('diagnoseNodes').onclick=async()=>{const button=document.getElementById('diagnoseNodes');button.disabled=true;try{const response=await fetch('/api/nodes/diagnose',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user:'林晓雯'})}),data=await response.json();if(!response.ok)throw new Error(data.error||'节点诊断失败');extWrite('embodiedNodes',data.nodes||[]);document.getElementById('nodeDiagnosis').textContent=data.warnings.length?data.warnings.join('；'):`${data.nodes.length} 个节点未发现预警`;showToast(data.warnings.length?`发现 ${data.warnings.length} 条节点预警`:'节点诊断完成')}catch(error){showToast(error.message)}finally{button.disabled=false}};document.querySelectorAll('[data-node-token]').forEach(button=>button.onclick=async()=>{if(!confirm(`轮换 ${button.dataset.nodeToken} 的接入凭证？旧凭证会立即失效。`))return;button.disabled=true;try{const response=await fetch('/api/nodes/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:button.dataset.nodeToken})}),data=await response.json();if(!response.ok)throw new Error(data.error||'凭证轮换失败');showNodeCredential(data.node.id,data.agentToken)}catch(error){showToast(error.message)}finally{button.disabled=false}})}
+  function bindNodes(){const register=document.getElementById('nodeRegister');register.onclick=async()=>{const id=document.getElementById('nodeId').value.trim(),type=document.getElementById('nodeType').value,site=document.getElementById('nodeSite').value.trim(),agentVersion=document.getElementById('nodeVersion').value.trim(),capacityGb=Number(document.getElementById('nodeCapacity').value);if(!id||!site){showToast('请填写节点编号和部署位置');return}register.disabled=true;try{const response=await fetch('/api/nodes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,type,site,agentVersion,capacityGb,user:'林晓雯'})}),data=await response.json();if(!response.ok)throw new Error(data.error||'节点登记失败');extWrite('embodiedNodes',data.nodes||[]);moduleTemplates.nodes=nodesTemplate();showPage('nodes');refreshNotifications();if(data.agentToken)showNodeCredential(data.node.id,data.agentToken);else showToast(`节点 ${data.node.id} 已更新`)}catch(error){showToast(error.message)}finally{register.disabled=false}};document.getElementById('diagnoseNodes').onclick=async()=>{const button=document.getElementById('diagnoseNodes');button.disabled=true;try{const response=await fetch('/api/nodes/diagnose',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user:'林晓雯'})}),data=await response.json();if(!response.ok)throw new Error(data.error||'节点诊断失败');extWrite('embodiedNodes',data.nodes||[]);document.getElementById('nodeDiagnosis').textContent=data.warnings.length?data.warnings.join('；'):`${data.nodes.length} 个节点未发现预警`;showToast(data.warnings.length?`发现 ${data.warnings.length} 条节点预警`:'节点诊断完成')}catch(error){showToast(error.message)}finally{button.disabled=false}};document.querySelectorAll('[data-node-token]').forEach(button=>button.onclick=async()=>{if(!confirm(`轮换 ${button.dataset.nodeToken} 的接入凭证？旧凭证会立即失效。`))return;button.disabled=true;try{const response=await fetch('/api/nodes/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:button.dataset.nodeToken})}),data=await response.json();if(!response.ok)throw new Error(data.error||'凭证轮换失败');showNodeCredential(data.node.id,data.agentToken)}catch(error){showToast(error.message)}finally{button.disabled=false}});
+    const loadRobotRoutes=async()=>{
+      const tbody=document.getElementById('robotRoutesBody');if(!tbody)return;
+      try{
+        const resp=await rawFetch('/api/robots/routes',{cache:'no-store'}),data=await resp.json();
+        const routes=data?.routes||[];
+        tbody.innerHTML=routes.length?routes.map(r=>`<tr><td><b>${escapeHtml(r.sn)}</b><br><small>${escapeHtml(r.city||'')}</small></td><td>${escapeHtml(r.model||'')}</td><td><code>${escapeHtml(r.sourceDirectoryRoute||r.lerobotRoute||'')}</code></td><td><code>${escapeHtml(r.tokenPrefix||'--')}</code></td><td><span class="tier-pill ${r.locked?'tier-a':'tier-none'}">${r.locked?'已锁定防漂移':'未锁定'}</span></td><td><button class="btn" type="button" data-rbt-lock="${escapeHtml(r.id)}" data-next-lock="${r.locked?'0':'1'}">${r.locked?'解锁':'锁定路由'}</button> <button class="btn" type="button" data-rbt-rotate="${escapeHtml(r.id)}">轮换令牌</button></td></tr>`).join(''):'<tr><td colspan="6"><div class="empty-inline">尚未登记机台 SN 路由</div></td></tr>';
+        tbody.querySelectorAll('[data-rbt-lock]').forEach(btn=>btn.onclick=async()=>{
+          btn.disabled=true;
+          try{const r=await rawFetch(`/api/robots/routes/${encodeURIComponent(btn.dataset.rbtLock)}/lock`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({locked:btn.dataset.nextLock==='1'})}),d=await r.json();if(!r.ok)throw new Error(d.error||'操作失败');showToast(d.route.locked?'机台路由已锁定':'机台路由已解锁');loadRobotRoutes()}catch(e){showToast(e.message)}finally{btn.disabled=false}
+        });
+        tbody.querySelectorAll('[data-rbt-rotate]').forEach(btn=>btn.onclick=async()=>{
+          btn.disabled=true;
+          try{const r=await rawFetch(`/api/robots/routes/${encodeURIComponent(btn.dataset.rbtRotate)}/rotate-token`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}),d=await r.json();if(!r.ok)throw new Error(d.error||'轮换失败');showNodeCredential(d.route.sn,d.token);loadRobotRoutes()}catch(e){showToast(e.message)}finally{btn.disabled=false}
+        });
+      }catch(error){tbody.innerHTML=`<tr><td colspan="6">${escapeHtml(error.message)}</td></tr>`}
+    };
+    document.getElementById('rbtRouteSave')?.addEventListener('click',async event=>{
+      const btn=event.currentTarget,sn=document.getElementById('rbtRouteSn')?.value.trim(),dir=document.getElementById('rbtRouteDir')?.value.trim();
+      if(!sn||!dir){showToast('请填写机台 SN 和采集目录路由');return}
+      btn.disabled=true;
+      try{
+        const resp=await rawFetch('/api/robots/routes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sn,city:document.getElementById('rbtRouteCity')?.value.trim()||'默认基地',model:document.getElementById('rbtRouteModel')?.value||'marvin',sourceDirectoryRoute:dir,lockImmediately:true})}),data=await resp.json();
+        if(!resp.ok||data.ok!==true)throw new Error(data.error||'登记失败');
+        if(data.token)showNodeCredential(data.route.sn,data.token);
+        showToast(`机台 ${data.route.sn} 路由已登记并锁定`);loadRobotRoutes();
+      }catch(error){showToast(error.message)}finally{btn.disabled=false}
+    });
+    loadRobotRoutes();
+  }
   function usersTemplate(){const members=extRead('embodiedMembers',[]),policies=extRead('embodiedRolePolicies',{}),active=members.filter(item=>item.status==='正常').length,pending=members.filter(item=>item.status==='待激活').length,disabled=members.filter(item=>item.status==='已停用').length,authMode=extRead('embodiedAuthMode','disabled');return m(`
     [div class="ext-kpis"][div class="ext-kpi"][span]成员账号[/span][b]${members.length}[/b][small]服务端持久化记录[/small][/div][div class="ext-kpi"][span]正常账号[/span][b]${active}[/b][small]可通过登录验证[/small][/div][div class="ext-kpi"][span]待激活[/span][b]${pending}[/b][small]暂不可登录[/small][/div][div class="ext-kpi"][span]身份认证[/span][b]${authMode==='local'?'已启用':'未启用'}[/b][small]本地账号与签名会话[/small][/div][/div]
     [div class="ext-grid"][section class="panel"][div class="panel-head"][div][div class="panel-title"]创建成员账号[/div][div class="panel-sub"]由管理员设置初始密码，建议通过安全渠道单独告知成员[/div][/div][/div][div class="ext-form"][div class="form-row"][div][label]姓名[/label][input class="input" id="memberName" style="width:100%" placeholder="成员姓名" /][/div][div][label]工作邮箱[/label][input class="input" id="memberEmail" type="email" style="width:100%" placeholder="name@company.com" /][/div][/div][div class="form-row"][div][label]平台角色[/label][select class="select" id="memberRole" style="width:100%"]${ROLE_NAMES.map(role=>`[option]${role}[/option]`).join('')}[/select][/div][div][label]数据域[/label][select class="select" id="memberDomain" style="width:100%"]${['全部数据域',...DATA_TYPES].map(domain=>`[option]${domain}[/option]`).join('')}[/select][/div][/div][label]初始密码[/label][input class="input" id="memberPassword" type="password" autocomplete="new-password" style="width:100%" placeholder="至少 10 位，包含字母和数字" /][div class="modal-foot" style="padding:14px 0 0"][button class="btn primary" id="memberRegister"][i data-lucide="user-plus"][/i]创建账号[/button][/div][/div][/section]
@@ -1731,7 +2158,7 @@
           [div class="field"][label]视频最低宽度[/label][input id="videoMinWidth" type="number" min="1" value="${settings.video?.minWidth??640}" /][/div]
           [div class="field"][label]视频最低高度[/label][input id="videoMinHeight" type="number" min="1" value="${settings.video?.minHeight??480}" /][/div]
           [div class="field"][label]物理质检档位[/label][select id="physicsProfile"]${[['strict','严格'],['balanced','平衡（默认）'],['relaxed','宽松']].map(([v,l])=>`<option value="${v}"${(settings.physics?.profile||'balanced')===v?' selected':''}>${l}</option>`).join('')}[/select][/div]
-          [div class="field"][label]机器人机型预设[/label][select id="physicsRobotProfile"]${[['auto','自动（零配置统计推断）'],['so101','SO-100 / SO-101（6 轴 deg）'],['aloha_vx300s','ALOHA ViperX-300S（14 轴 rad）'],['piper','AgileX Piper（7 轴 rad）'],['franka_panda','Franka Panda（7+1 轴 rad）']].map(([v,l])=>`<option value="${v}"${(settings.physics?.robotProfile||'auto')===v?' selected':''}>${l}</option>`).join('')}[/select][/div]
+          [div class="field"][label]机器人机型预设[/label][select id="physicsRobotProfile"]${[['auto','自动（零配置统计推断）'],['marvin','MARVIN 双臂（16 轴）'],['rm75','RM75 双臂（16 轴）'],['r1pro','R1 Pro（20 轴）'],['acone','ACONE 双臂（14 轴）'],['telebotw','TeleBot-W（22 轴）'],['so101','SO-100 / SO-101（6 轴 deg）'],['aloha_vx300s','ALOHA ViperX-300S（14 轴 rad）'],['piper','AgileX Piper（7 轴 rad）'],['franka_panda','Franka Panda（7+1 轴 rad）']].map(([v,l])=>`<option value="${v}"${(settings.physics?.robotProfile||'auto')===v?' selected':''}>${l}</option>`).join('')}[/select][/div]
           [div class="field"][label]视觉质检档位[/label][select id="visualProfile"]${[['strict','严格'],['balanced','平衡（默认）'],['relaxed','宽松']].map(([v,l])=>`<option value="${v}"${(settings.visual?.profile||'balanced')===v?' selected':''}>${l}</option>`).join('')}[/select][/div]
           [div class="field"][label]相邻帧硬跳变上限（0 关闭）[/label][input id="physicsMaxStepDelta" type="number" min="0" step="0.1" value="${settings.physics?.maxStepDelta??0}" /][/div]
         [/div]
@@ -1897,7 +2324,55 @@
     const refresh=async()=>{try{const response=await fetch('/api/ops',{cache:'no-store'}),data=await response.json();if(!response.ok)throw new Error(data.error||'服务状态不可用');document.getElementById('opsService').textContent='运行中';document.getElementById('opsFiles').textContent=`${data.storage.files} 个`;document.getElementById('opsStorage').textContent=formatBytes(data.storage.bytes);document.getElementById('opsIssues').textContent=data.issuesOpen;document.getElementById('opsNote').textContent=`已运行 ${Math.floor(data.uptimeSeconds/60)} 分钟 · 可用空间 ${formatBytes(data.storage.freeBytes)} · 流式上传已启用`}catch(error){document.getElementById('opsService').textContent='不可用';document.getElementById('opsNote').textContent=error.message}};
     document.getElementById('createBackup').onclick=async()=>{const button=document.getElementById('createBackup');button.disabled=true;try{const response=await fetch('/api/backup',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}),data=await response.json();if(!response.ok)throw new Error(data.error||'快照创建失败');showToast(`完整备份已创建并校验：${data.backup}`);refresh()}catch(error){showToast(error.message)}finally{button.disabled=false}};
     document.getElementById('reconcileStorage').onclick=async()=>{const button=document.getElementById('reconcileStorage');button.disabled=true;try{const response=await fetch('/api/storage/reconcile',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}),data=await response.json();if(!response.ok)throw new Error(data.error||'存储校验失败');const report=data.report;showToast(report.healthy?'存储一致性校验通过':`发现 ${report.missing.length+report.sizeMismatch.length+report.orphan.length} 项存储异常`);document.getElementById('opsNote').textContent=report.healthy?`存储校验通过 · ${report.referencedFiles} 个文件 · ${new Date(report.checkedAt).toLocaleString('zh-CN',{hour12:false})}`:`存储异常：缺失 ${report.missing.length} · 大小不一致 ${report.sizeMismatch.length} · 孤儿 ${report.orphan.length}`}catch(error){showToast(error.message)}finally{button.disabled=false}};
-    refresh();lucide.createIcons();
+    refresh();
+    if(!document.getElementById('opsGovernanceHub')){
+      const hub=document.createElement('div');hub.id='opsGovernanceHub';
+      hub.innerHTML=`
+        <section class="p23-card" id="opsLedgerCard"><div class="p23-head"><div><h3>运行中心：磁盘健康（&lt;200 GiB 预警）与 Raw → Episode 流水账</h3><small>实时监控本机/NAS 卷余量、任务池状态与各批次物化入库进度</small></div><button class="btn" id="opsLedgerRefresh" type="button">刷新流水账</button></div><div id="opsLedgerBody"><div class="empty-inline">正在加载运行中心流水账…</div></div></section>
+        <section class="p23-card" id="opsWorkloadCard"><div class="p23-head"><div><h3>人员/机台工作量对账与我的待办</h3><small>区分主责与协作且不重复计功，显式统计未评级与待复核缺口</small></div><div class="row-actions"><select class="select" id="opsWorkloadRange"><option value="all">全部时间</option><option value="today">最近 24 小时</option><option value="7d">近 7 天</option><option value="30d">近 30 天</option></select><button class="btn" id="opsWorkloadExport" type="button">导出工作量 CSV</button></div></div><div id="opsTodosBody"></div><div id="opsWorkloadBody"><div class="empty-inline">正在加载工作量对账…</div></div></section>
+        <section class="p23-card" id="opsModulesCard"><div class="p23-head"><div><h3>Core + 可插拔扩展模块注册表</h3><small>Core 底座锁定保护闭环完整；格式与运营扩展可按需启停并记入审计</small></div></div><div class="p23-mod-grid" id="opsModulesGrid"><div class="empty-inline">正在加载模块目录…</div></div></section>`;
+      const opsEl=document.getElementById('productionOps');
+      if(opsEl?.parentNode)opsEl.parentNode.insertBefore(hub,opsEl.nextSibling);
+      let latestWorkload=null;
+      const loadLedger=async()=>{
+        const body=document.getElementById('opsLedgerBody');if(!body)return;
+        try{
+          const resp=await rawFetch('/api/operations/ledger',{cache:'no-store'}),d=await resp.json();
+          const vols=(d.volumes||[]).map(v=>`<div class="p23-stat"><span>${escapeHtml(v.label)}</span><b>${v.freeGiB} / ${v.totalGiB} GiB</b><small style="color:${v.alertLevel==='critical'?'#dc2626':v.alertLevel==='warning'?'#d97706':'#16a34a'}">${escapeHtml(v.alertMessage)}</small></div>`).join('');
+          const alerts=(d.alerts||[]).map(a=>`<div class="p23-alert ${a.level==='critical'?'critical':''}">${escapeHtml(a.title)}：${escapeHtml(a.detail)}</div>`).join('');
+          const rows=(d.bundles||[]).slice(0,20).map(b=>`<tr><td><b>${escapeHtml(b.bundleName)}</b><br><small>${escapeHtml(b.provenanceVersion)}</small></td><td>${b.episodes} 条 / ${b.frames} 帧</td><td>${b.passed} 通过 · ${b.pending} 待检 · ${b.failed} 异常</td><td>S:${b.tierS} / A:${b.tierA} · ${b.segmented} 已分段</td><td>${escapeHtml(b.primaryOwner||'未指派')}</td></tr>`).join('');
+          body.innerHTML=`<div class="p23-grid">${vols}<div class="p23-stat"><span>后台资源池队列</span><b>运行 ${d.jobs?.running||0} · 排队 ${d.jobs?.queued||0}</b><small>失败/中断 ${d.jobs?.failed||0} · 已完成 ${d.jobs?.succeeded||0}</small></div></div>${alerts}<div class="table-scroll" style="margin-top:8px"><table class="module-table"><thead><tr><th>批次 / 溯源模式</th><th>规模</th><th>质检流水</th><th>分级 / 分段</th><th>主责人</th></tr></thead><tbody>${rows||'<tr><td colspan="5"><div class="empty-inline">暂无入库批次</div></td></tr>'}</tbody></table></div>`;
+        }catch(e){body.textContent=e.message}
+      };
+      const loadWorkload=async()=>{
+        const wBody=document.getElementById('opsWorkloadBody'),tBody=document.getElementById('opsTodosBody'),range=document.getElementById('opsWorkloadRange')?.value||'all';
+        try{
+          const [wr,tr]=await Promise.all([rawFetch(`/api/analytics/workload?range=${encodeURIComponent(range)}`,{cache:'no-store'}).then(r=>r.json()),rawFetch('/api/collaboration/todos',{cache:'no-store'}).then(r=>r.json())]);
+          latestWorkload=wr;
+          const todos=tr?.todos||[];
+          if(tBody)tBody.innerHTML=todos.length?`<div class="p23-alert ok">我的待办批次（${todos.length}）：${todos.map(t=>`${escapeHtml(t.bundleName)}（${escapeHtml(t.roles.join('/'))} · 待检 ${t.qcPending} · 未定级 ${t.ungraded}）`).join('；')}</div>`:'<div class="ops-note" style="margin:0">当前账号暂无指派待办批次（可在“生产批次”页指派）。</div>';
+          const mRows=(wr.members||[]).map(m=>`<tr><td><b>${escapeHtml(m.name)}</b></td><td>${m.importedEpisodes}</td><td>S:${m.gradedS} / A:${m.gradedA} / 否:${m.gradedFail}</td><td>${m.segmentedEpisodes}</td><td>主责 ${m.assignedPrimaryBatches} · 协作 ${m.assignedCollaboratorBatches}</td></tr>`).join('');
+          const rRows=(wr.robots||[]).map(r=>`<tr><td><b>${escapeHtml(r.robot)}</b></td><td>${r.episodes}</td><td>${r.frames}</td><td>${r.passedQc}</td><td>S:${r.tierS} / A:${r.tierA} / 未评:${r.ungraded}</td></tr>`).join('');
+          if(wBody)wBody.innerHTML=`<div class="p23-grid"><div class="p23-stat"><span>统计窗口 Episode</span><b>${wr.summary?.totalEpisodes||0}</b></div><div class="p23-stat"><span>已完成分段</span><b>${wr.summary?.segmentedCount||0}</b></div><div class="p23-stat"><span>未定级缺口</span><b>${wr.summary?.ungradedCount||0}</b></div><div class="p23-stat"><span>未通过质检缺口</span><b>${wr.summary?.unverifiedQcCount||0}</b></div></div><div class="table-scroll" style="margin-top:8px"><table class="module-table"><thead><tr><th>成员</th><th>导入数</th><th>人工定级 (S/A/否)</th><th>分段数</th><th>指派批次（不重复计功）</th></tr></thead><tbody>${mRows||'<tr><td colspan="5"><div class="empty-inline">暂无成员工作量记录</div></td></tr>'}</tbody></table></div><div class="table-scroll" style="margin-top:8px"><table class="module-table"><thead><tr><th>机台 / 节点</th><th>Episode</th><th>总帧数</th><th>质检通过</th><th>评级分布</th></tr></thead><tbody>${rRows||'<tr><td colspan="5"><div class="empty-inline">暂无机台工作量记录</div></td></tr>'}</tbody></table></div>`;
+        }catch(e){if(wBody)wBody.textContent=e.message}
+      };
+      const loadModules=async()=>{
+        const grid=document.getElementById('opsModulesGrid');if(!grid)return;
+        try{
+          const resp=await rawFetch('/api/modules',{cache:'no-store'}),d=await resp.json();
+          grid.innerHTML=(d.modules||[]).map(mod=>`<div class="p23-mod"><div class="p23-mod-top"><b>${escapeHtml(mod.name)}</b><span class="tier-pill ${mod.locked?'tier-a':mod.enabled?'tier-s':'tier-none'}">${mod.locked?'Core 锁定':mod.enabled?'扩展已启用':'已停用'}</span></div><small style="color:var(--muted)">${escapeHtml(mod.id)} · v${escapeHtml(mod.version)}</small><p>${escapeHtml(mod.description||'')}</p>${mod.locked?'':`<div><button class="btn" type="button" data-mod-toggle="${escapeHtml(mod.id)}" data-mod-next="${mod.enabled?'0':'1'}">${mod.enabled?'停用扩展':'启用扩展'}</button></div>`}</div>`).join('');
+          grid.querySelectorAll('[data-mod-toggle]').forEach(btn=>btn.onclick=async()=>{
+            btn.disabled=true;
+            try{const r=await rawFetch('/api/modules/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:btn.dataset.modToggle,enabled:btn.dataset.modNext==='1'})}),res=await r.json();if(!r.ok)throw new Error(res.error||'切换失败');showToast(`${res.module.name} 已${res.module.enabled?'启用':'停用'}`);loadModules()}catch(e){showToast(e.message)}finally{btn.disabled=false}
+          });
+        }catch(e){grid.textContent=e.message}
+      };
+      document.getElementById('opsLedgerRefresh')?.addEventListener('click',loadLedger);
+      document.getElementById('opsWorkloadRange')?.addEventListener('change',loadWorkload);
+      document.getElementById('opsWorkloadExport')?.addEventListener('click',()=>downloadCsv('workload-analytics.csv',latestWorkload?.members||[]));
+      loadLedger();loadWorkload();loadModules();
+    }
+    lucide.createIcons();
   }
   function bindDeletePermissionButtons(){
     if(authUser?.isPlatformOwner!==true)return;
